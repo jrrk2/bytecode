@@ -485,7 +485,7 @@ let tokenize () =
         go !j (TId (substring i !j) :: acc)
       end else if c = 34 then begin
         (* a string literal.  A backslash escapes the next character, with
-           n, r and t meaning newline, return and tab; anything else after
+           n, r, t and b meaning newline, return, tab and backspace; anything else after
            one stands for itself, which covers the quote and the backslash.
            Escapes change the length, so it is built in a buffer rather
            than cut out of the line. *)
@@ -499,7 +499,7 @@ let tokenize () =
               bytes_set b !n (char_of_int (hex_val (char_at (!j + 2)) * 16 + hex_val (char_at (!j + 3))));
               n := !n + 1; j := !j + 4
             end else begin
-              let v = if e = 110 then 10 else if e = 114 then 13
+              let v = if e = 110 then 10 else if e = 98 then 8 else if e = 114 then 13
                       else if e = 116 then 9 else e in
               bytes_set b !n (char_of_int v); n := !n + 1; j := !j + 2
             end
@@ -517,7 +517,7 @@ let tokenize () =
         go (i + 3) (TInt (char_at (i + 1)) :: acc)
       end else if c = 39 && i + 3 < !line_len && char_at (i + 1) = 92 && char_at (i + 3) = 39 then begin
         let e = char_at (i + 2) in
-        let v = if e = 110 then 10 else if e = 114 then 13 else if e = 116 then 9
+        let v = if e = 110 then 10 else if e = 98 then 8 else if e = 114 then 13 else if e = 116 then 9
                 else if e = 48 then 0 else e in
         go (i + 4) (TInt v :: acc)
       end else if c = 39 && i + 1 < !line_len && is_alpha (char_at (i + 1)) then begin
@@ -1705,6 +1705,24 @@ let generalize env t =
     | i :: r -> keep r (if mem_int i fe then a else i :: a) in
   Forall (keep ft [], t)
 
+(* OCaml's value restriction: only an expression that computes nothing may be given a polymorphic type.  Without it
+   "ref []" is a list of anything at each use, and an int put in can be taken out as a string. *)
+let rec is_value e = match e with
+  | Int _ -> true
+  | Float _ -> true
+  | Str _ -> true
+  | Bool _ -> true
+  | Var _ -> true
+  | Fun (_, _) -> true
+  | Tuple l -> all_values l
+  | Con (_, l) -> all_values l
+  | Let (_, _, a, b) -> is_value a && is_value b
+  | LetRecs (_, b) -> is_value b
+  | _ -> false
+and all_values l = match l with [] -> true | e :: r -> is_value e && all_values r
+
+let generalize_let env e t = if is_value e then generalize env t else Forall ([], t)
+
 let instantiate sc = match sc with
   | Forall ([], t) -> t
   | Forall (q, t) ->
@@ -1907,7 +1925,7 @@ let rec infer env e = match e with
        match check with
        | Err m -> Err m
        | Ok () ->
-         let sc = generalize env tb in
+         let sc = generalize_let env bound tb in
          infer ((name, sc) :: env) body)
   | Try (body, name, handler) ->
     (match infer env body with
@@ -2222,6 +2240,11 @@ let rec ctor_arity c = match find_ctor !constructors c with
   | Err _ -> 0 - 1
   | Ok (_, _, args) -> let rec n l = match l with [] -> 0 | _ :: r -> 1 + n r in n args
 
+(* the same within one type: a later type may have a constructor of the same name and another arity *)
+let rec arity_in l t c = match l with
+  | [] -> 0 - 1
+  | (n, (t2, _, args)) :: r -> if string_equal n c && string_equal t2 t then count_list args else arity_in r t c
+
 let rec find_order l t = match l with
   | [] -> Err ("unknown type " ^^ t)
   | (n, cs) :: r -> if string_equal n t then Ok cs else find_order r t
@@ -2237,13 +2260,13 @@ let ctor_layout c = match find_ctor !constructors c with
       let rec go l = match l with
         | [] -> ()
         | x :: r ->
-          let a = ctor_arity x in
+          let a = arity_in !constructors tname x in
           (if string_equal x c then mine := (if a = 0 then !nc else !nb));
           (if a = 0 then nc := !nc + 1 else nb := !nb + 1);
           go r in
       go cs;
       if !mine < 0 then Err ("unknown constructor " ^^ c)
-      else Ok (!nc, !nb, !mine, ctor_arity c)
+      else Ok (!nc, !nb, !mine, arity_in !constructors tname c)
 
 (* ---- images ----
    Compiling for a chain load rather than for this session: the code goes
@@ -2313,14 +2336,17 @@ let iw_send_piece () =
   (!img_send_hook) (32 + 4 * w0) 1024 (fun (i : int) -> iw_b (a + i));
   iw_flushed := w0 + 256
 
+(* a word's top byte with its sign, so that a negative constant is read back as itself, on a 64-bit host too *)
+let signed8 b = (b lxor 0x80) - 0x80
+
 let iw_rd w =
   if w < 256 then
     int_of_char (bytes_get iw_first (4 * w)) lor (int_of_char (bytes_get iw_first (4 * w + 1)) lsl 8)
-    lor (int_of_char (bytes_get iw_first (4 * w + 2)) lsl 16)
+    lor (int_of_char (bytes_get iw_first (4 * w + 2)) lsl 16) lor (signed8 (int_of_char (bytes_get iw_first (4 * w + 3))) lsl 24)
   else if w < !iw_flushed then begin puts "image: a patch reaches back past the window"; newline (); 0 end
   else begin
     let a = iw_slot w in
-    iw_b a lor (iw_b (a + 1) lsl 8) lor (iw_b (a + 2) lsl 16)
+    iw_b a lor (iw_b (a + 1) lsl 8) lor (iw_b (a + 2) lsl 16) lor (signed8 (iw_b (a + 3)) lsl 24)
   end
 
 let iw_wr w v =
@@ -2336,14 +2362,15 @@ let iw_wr w v =
     if w + 1 > !iw_hw then iw_hw := w + 1
   end
 
+(* all four bytes: the emitter copies constants through here *)
 let code_rd w =
   if !img_mode && !img_dev <> 0 then iw_rd w
   else if !img_mode then begin
     let a = 0x100000 + !img_at + 32 + w * 4 in
-    io_read a lor (io_read (a + 1) lsl 8) lor (io_read (a + 2) lsl 16)
+    io_read a lor (io_read (a + 1) lsl 8) lor (io_read (a + 2) lsl 16) lor (signed8 (io_read (a + 3)) lsl 24)
   end else begin
     let a = code_win + w * 4 in
-    io_read a lor (io_read (a + 1) lsl 8) lor (io_read (a + 2) lsl 16)
+    io_read a lor (io_read (a + 1) lsl 8) lor (io_read (a + 2) lsl 16) lor (signed8 (io_read (a + 3)) lsl 24)
   end
 
 let code_wr w v =
@@ -2667,6 +2694,11 @@ and mem_str x l = match l with
   | [] -> false
   | y :: r -> string_equal x y || mem_str x r
 
+(* fun x x -> e: the later parameter is the one e sees, so the earlier one loses its name *)
+let rec hide_dups l = match l with
+  | [] -> []
+  | x :: r -> (if mem_str x r then "" else x) :: hide_dups r
+
 (* every literal in an expression, so each can be given a slot before the
    phrase that uses it is compiled *)
 let rec strs_in e acc = match e with
@@ -2861,6 +2893,7 @@ let rec comp env e =
       | Fun (x, b) -> params b (x :: acc)
       | _ -> (rev_acc acc [], t) in
     let (ps, body) = params e [] in
+    let ps = hide_dups ps in
     let rec count l = match l with [] -> 0 | _ :: r -> 1 + count r in
     (* whatever the body uses from out here has to travel with it; a global
        is reachable from anywhere and so is left alone *)
@@ -2911,7 +2944,7 @@ let rec comp env e =
       (match l with [] -> (rev_acc acc [], []) | a :: r -> split r (m - 1) (a :: acc)) in
     let (first, rest) = split args n [] in
     comp env (apps (Prim (k, c, first)) rest)
-  | App (Var f, a) when float_prim1 f >= 0 ->
+  | App (Var f, a) when float_prim1 f >= 0 && stack_idx env f 0 < 0 && stack_idx !cap f 0 < 0 && glob_slot !globals f < 0 ->
     if not_b (comp env a) then false
     else begin emit op_c_call1; emit (float_prim1 f); true end
   | App (_, _) ->
@@ -3009,28 +3042,31 @@ let rec comp env e =
   | For (x, lo, hi, up, b) ->
     (* the variable and the (once-evaluated) limit are two stack slots; the variable is
        compared with the limit, the body runs with the variable in scope, and the variable
-       is stepped in place with ASSIGN *)
+       is stepped in place with ASSIGN, unless it has reached the limit: past max_int it would wrap round *)
     if not_b (comp env lo) then false
     else begin
       emit op_push;
-      let e1 = x :: env in
-      if not_b (comp e1 hi) then false
+      (* the limit is outside the scope of the variable: for i = 0 to i - 1 counts to the i there was before *)
+      if not_b (comp ("" :: env) hi) then false
       else begin
         emit op_push;
-        let e2 = "" :: e1 in
-        let top = here () in
+        let e2 = "" :: x :: env in
         emit op_acc; emit 0; emit op_push;                  (* the limit, copied *)
         emit op_acc; emit 2;                                (* the variable *)
         emit (if up then op_leint else op_geint);
         emit op_branchifnot; let exit_at = here () in emit 0;
+        let top = here () in
         if not_b (comp e2 b) then false
         else begin
+          emit op_acc; emit 0; emit op_push; emit op_acc; emit 2; emit op_neq;
+          emit op_branchifnot; let last_at = here () in emit 0;
           emit op_acc; emit 1;
           emit op_offsetint; emit (if up then 1 else 0 - 1);
           emit op_assign; emit 1;
           emit op_branch; let back = here () in emit 0;
           patch_branch back top;
           patch_branch exit_at (here ());
+          patch_branch last_at (here ());
           emit op_pop; emit 2;
           emit op_constint; emit 0;
           true
@@ -3631,20 +3667,17 @@ and comp_binop env op a b =
 
 
 (* A whole phrase: compile it above the program, point the doorway at it,
-   and call.  A top-level binding takes a global slot -- the same one again
-   if the name is being redefined -- and a recursive one is registered
+   and call.  A top-level binding takes a global slot of its own -- a new one
+   when the name is being redefined, so that what was compiled before goes on
+   seeing the old value -- and a recursive one is registered
    before its body is compiled, so the body can find it. *)
 let slot_for name =
-  let g = glob_slot !globals name in
-  if g >= 0 then g
+  let k = !next_global in
+  if k >= globals_max then begin comp_err := "no globals left"; 0 - 1 end
   else begin
-    let k = !next_global in
-    if k >= globals_max then begin comp_err := "no globals left"; 0 - 1 end
-    else begin
-      next_global := k + 1;
-      globals := (name, k) :: !globals;
-      k
-    end
+    next_global := k + 1;
+    globals := (name, k) :: !globals;
+    k
   end
 
 (* what an image in progress has collected: where each phrase's code starts
@@ -3742,7 +3775,7 @@ let run_phrase_body e name =
         | [] -> true
         | (n, b) :: r ->
           if not_b (comp [] b) then false
-          else begin emit op_setglobal; emit (slot_for n); each r end in
+          else begin emit op_setglobal; emit (glob_slot !globals n); each r end in
       if reserve bs && each bs then begin emit op_constint; emit 0; emit op_return; emit 1; true end
       else false
     | Let (recursive, n, bound, Var v) when string_equal v n ->
@@ -5764,7 +5797,7 @@ let infer_line e = match e with
        let check = if recursive then unify self tb else Ok () in
        match check with
        | Err m -> Err m
-       | Ok () -> Ok (name, generalize !type_session tb, tb))
+       | Ok () -> Ok (name, generalize_let !type_session bound tb, tb))
   | _ -> (match infer !type_session e with
           | Err m -> Err m
           | Ok t -> Ok ("", Forall ([], t), t))
@@ -5887,6 +5920,7 @@ let evaluate_line_unsafe () =
       | Err m -> puts "error: "; puts m; newline ()
       | Ok (_, _ :: _) -> puts "error: unexpected input at the end"; newline ()
       | Ok (e, []) ->
+        let old_types = !type_session and old_globals = !globals in
         match infer_line e with
         | Err m ->
           puts "error: "; puts m;
@@ -5913,7 +5947,10 @@ let evaluate_line_unsafe () =
                 | Failure m -> Err ("exception Failure \"" ^^ m ^^ "\"")
                 | Sys_error m -> Err ("exception Sys_error \"" ^^ m ^^ "\"")
                 | _ -> Err "uncaught exception") with
-         | Err m -> puts "error: "; puts m; newline ()
+         | Err m ->
+           (* a definition that failed defines nothing: the name keeps its old meaning, if it had one *)
+           (if top_let then begin type_session := old_types; globals := old_globals end);
+           puts "error: "; puts m; newline ()
          | Ok v ->
            let elapsed = now () - t0 in
            (* compiling for an image says nothing per phrase (the UART is much slower than the compiler, and nothing was

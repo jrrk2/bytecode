@@ -374,7 +374,8 @@ module ocaml4142_vm_rtl #(
   // the collector's self-check (DEBUG_TRACE): after a collection, anything still pointing into the old space
   logic [2:0]  chk_ph;
   logic [HEAP_AW:0] chk_idx;
-  logic [15:0] chk_f, chk_size;
+  logic [16:0] chk_f;            // one bit more than a size: it counts the header too, up to 65536
+  logic [15:0] chk_size;
   logic [STACK_AW:0] chk_i;
   logic [4:0]  chk_seen;
   logic        ver_seen;        // a copied word differed from its original (letter X, once per collection)
@@ -1618,7 +1619,7 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              accu <= Val_int(Int_val(accu) >>> Int_val(st_rd_a));
+              accu <= {{(VALUEW-32){1'b0}}, (accu[31:0] >> Int_val(st_rd_a)) | 32'd1};  // unsigned: Int_val would shift the sign in
               sp   <= sp + 1;
             end
 
@@ -1783,6 +1784,10 @@ module ocaml4142_vm_rtl #(
 
             BOOLNOT: accu <= (accu == VAL_FALSE) ? VAL_TRUE : VAL_FALSE;
 
+            // ISINT: is accu an immediate?  ocamlc emits it for a match on a type with one constant
+            // constructor and several others, such as Coq's Z (Z0 | Zpos | Zneg).
+            ISINT: accu <= accu[0] ? VAL_TRUE : VAL_FALSE;
+
             BRANCH: begin
               pc <= pc + $signed(offset) - 1;
             end
@@ -1802,14 +1807,14 @@ module ocaml4142_vm_rtl #(
 
 
 
-            BEQ: begin
-              if ($signed(imm) == Int_val(accu)) begin
+            BEQ: begin  // an integer constant against a value that may be a block, whose address must not be read as one
+              if (accu[0] && $signed(imm) == Int_val(accu)) begin
                 pc <= pc + $signed(offset) - 1;
               end
             end
 
             BNEQ: begin
-              if ($signed(imm) != Int_val(accu)) begin
+              if (!accu[0] || $signed(imm) != Int_val(accu)) begin
                 pc <= pc + $signed(offset) - 1;
               end
             end
@@ -2487,7 +2492,7 @@ module ocaml4142_vm_rtl #(
                   accu <= VAL_UNIT;
                 end
               endcase
-              sp += 1;
+              sp <= sp + 1;
             end
 
             C_CALL3:
@@ -2523,25 +2528,25 @@ module ocaml4142_vm_rtl #(
               $display("Unsupported C_CALL3: 0x%x", imm);
               `endif
               accu <= VAL_UNIT;
-              sp += 2;
+              sp <= sp + 2;
             end
 
             C_CALL4: begin
 
               accu <= VAL_UNIT;
-              sp += 3;
+              sp <= sp + 3;
             end
 
             C_CALL5: begin
 
               accu <= VAL_UNIT;
-              sp += 4;
+              sp <= sp + 4;
             end
 
             C_CALLN: begin
 
               accu <= VAL_UNIT;
-              sp += imm;
+              sp <= sp + imm;
             end
 
             // ATOM n, ATOM0 and the PUSH forms: an empty block of tag n.  The runtime's Atom(n) is one shared static block; here it is a
@@ -2740,6 +2745,10 @@ module ocaml4142_vm_rtl #(
           heap_read_a(gc_val[HEAP_AW+1:2]);      // header
           heap_read_b(gc_val[HEAP_AW+1:2] + 1);  // field 0: the forward pointer, if copied
           hold_for_read();
+        end else if (hm_rd_a[VALUEW-1]) begin
+          // an empty block copied before: its header is its new address (see S_GC_MARK)
+          gc_new <= {1'b0, hm_rd_a[VALUEW-2:0]};
+          state  <= gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
         end else if (hm_rd_a[7:0] == INFIX_TAG) begin
           // inside a CLOSUREREC block: forward the block, keep the offset
           gc_val <= gc_val - {hm_rd_a[31:16], 2'b00};
@@ -2786,8 +2795,9 @@ module ocaml4142_vm_rtl #(
         S_GC_MARK:
         if (!gc_mark_second) begin
           if (gc_size == 0) begin
-            // nowhere for a forward pointer, and a header marked forwarded would send a second reference to the next header
-            // word as if it were one: an empty block is copied every time it is reached, and left unmarked
+            // no field 0 for a forward pointer: it replaces the header, with the top bit, which no header has, set.  (Copied
+            // again for every reference, empty blocks could outgrow to-space, and one block became several.)
+            heap_write(gc_obj, {1'b1, {(VALUEW-3-HEAP_AW){1'b0}}, gc_new_idx[HEAP_AW-1:0], 2'b00});
             gc_free <= gc_free + 1;
             state <= gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
           end else begin
