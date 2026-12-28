@@ -84,3 +84,4 @@ program can tell that its blocks have moved.
 - Not covered: exceptions, C calls (which can also start a collection), floats, strings and arrays, ULTINT, UGEINT, OFFSETREF,
   VECTLENGTH, comparisons of two blocks.
 - The memories are ideal: a read returns the last write.
+- With `PROTECT` the RTL also has check bits, which `Rtl.lean` does not: `PROTECT=1 bash check.sh` compares that RTL with the same model.  See `../docs/PROTECTION.md`.

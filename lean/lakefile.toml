@@ -1,6 +1,6 @@
 name = "VmProof"
 version = "0.1.0"
-defaultTargets = ["VmProof", "Compiler", "cosim", "comptest"]
+defaultTargets = ["VmProof", "Compiler", "Protect", "cosim", "comptest"]
 
 [[lean_lib]]
 name = "VmProof"
@@ -15,3 +15,6 @@ name = "Compiler"
 [[lean_exe]]
 name = "comptest"
 root = "CompTest"
+
+[[lean_lib]]
+name = "Protect"

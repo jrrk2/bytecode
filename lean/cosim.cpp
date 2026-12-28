@@ -4,12 +4,24 @@
 #include "Vocaml4142_vm_rtl.h"
 #include "Vocaml4142_vm_rtl___024root.h"
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
 typedef enum
 #include "state_rtl_complete.h"
 #define R(f) t->rootp->ocaml4142_vm_rtl__DOT__##f
+// Protected registers are kept in f_q, with check bits in f_c; f is what the machine reads
+static unsigned ecc(unsigned long long d) {
+  static const unsigned long long row[7] = {0x844b12cb7ULL, 0x88952555bULL, 0x912649a6dULL, 0xa2388e38eULL, 0xc3c0f03f0ULL, 0x7c00ffc00ULL, 0x7fff00000ULL};
+  unsigned c = 0; for (int k = 0; k < 7; k++) c |= (unsigned)__builtin_parityll(d & row[k]) << k; return c;
+}
+// A word of memory without its check bits (34:32), which the Lean model does not have
+#ifndef PROTECT
+#define PROTECT 0  // as the RTL's parameter: check.sh passes both
+#endif
+static unsigned long long word(unsigned long long w) { return PROTECT ? w & ~(7ULL << 32) : w; }
+#define SET(f, v) (R(f) = R(f##_q) = (v), R(f##_c) = ecc(R(f##_q)), R(f##_r) = R(f##_q))
 static std::vector<unsigned> words(std::string p) {
   std::vector<unsigned> v; unsigned x; FILE *f = fopen(p.c_str(), "r"); if (!f) return v;
   while (fscanf(f, "%x", &x) == 1) v.push_back(x);
@@ -38,32 +50,55 @@ int main(int argc, char **argv) {
   auto *t = new Vocaml4142_vm_rtl;
   auto tick = [&] { t->clk = 0; t->eval(); t->clk = 1; t->eval(); };
   auto dump = [&](FILE *f) {
-    for (int i = 0; i < 1 << 15; i++) if (R(stack_mem)[i]) fprintf(f, "s %d %llu\n", i, (unsigned long long)R(stack_mem)[i]);
-    for (int i = 0; i < 1 << 18; i++) if (R(heap_mem)[i]) fprintf(f, "h %d %llu\n", i, (unsigned long long)R(heap_mem)[i]);
-    for (int i = 0; i < 1 << 13; i++) if (R(globals_mem)[i]) fprintf(f, "g %d %llu\n", i, (unsigned long long)R(globals_mem)[i]);
+    for (int i = 0; i < 1 << 15; i++) if (word(R(stack_mem)[i])) fprintf(f, "s %d %llu\n", i, word(R(stack_mem)[i]));
+    for (int i = 0; i < 1 << 18; i++) if (word(R(heap_mem)[i])) fprintf(f, "h %d %llu\n", i, word(R(heap_mem)[i]));
+    for (int i = 0; i < 1 << 13; i++) if (word(R(globals_mem)[i])) fprintf(f, "g %d %llu\n", i, word(R(globals_mem)[i]));
   };
   t->reset = 1; t->image_heap_words = heap.size(); tick();
   t->load_we = 1;
   for (size_t i = 0; i < heap.size(); i++) { t->load_globals = 0; t->load_addr = i; t->load_data = heap[i]; tick(); }
   for (size_t i = 0; i < glob.size(); i++) { t->load_globals = 1; t->load_addr = i; t->load_data = glob[i]; tick(); }
   t->load_we = 0; tick(); t->reset = 0;
+  long upsets = 0;
   unsigned q = 0, q_pc = ~0u; bool started = false;
   for (long c = 0; c < 100000000; c++) {
+    if (started && t->ecc_stopped) { fprintf(stderr, " stopped by its checks, cycle %ld", c); return 3; }
     if (t->state_out == S_FETCH && !started) {
-      if (FILE *g = fopen((dir + "/room.txt").c_str(), "r")) { unsigned n; if (fscanf(g, "%u", &n) == 1) { R(hp_limit) = R(hp) + n; R(gc_semi) = R(hp) + n - R(from_lo); } fclose(g); }
+      if (FILE *g = fopen((dir + "/room.txt").c_str(), "r")) { unsigned n; if (fscanf(g, "%u", &n) == 1) { SET(hp_limit, R(hp) + n); SET(gc_semi, R(hp) + n - R(from_lo)); } fclose(g); }
       started = true; fprintf(stderr, "%d", q_pc == t->pc ? 0 : 1);
       FILE *f = fopen((dir + "/start.txt").c_str(), "w");
       fprintf(f, "%u %u %u %zu %u %u %u\n", t->sp, t->dbg_hp, (unsigned)R(hp_limit), heap.size(), (unsigned)R(heap_lo), (unsigned)R(gc_semi), (unsigned)R(from_lo)); dump(f); fclose(f);
     }
     if (started) {
       auto n = name.find(t->state_out);
-      if (n == name.end() || t->halted || (t->state_out == S_DECIDE_IMM && !modelled(t->opcode_out))) { dump(stdout); return 0; }
+      if (n == name.end() || t->halted || (t->state_out == S_DECIDE_IMM && !modelled(t->opcode_out))) { dump(stdout); if (upsets) fprintf(stderr, " %ld", upsets); return 0; }
       printf("%s %u %llu %llu %u %u %u %u %u %u %u %u %u %u %u %llu %llu %u %u %u\n", n->second.c_str(), t->pc, (unsigned long long)R(accu),
              (unsigned long long)R(env), t->sp, (unsigned)R(hp), R(extra_args), t->imm, t->nvars, t->offset, t->alloc_wosize,
              t->alloc_tag, R(rd_phase), (unsigned)R(gc_free), (unsigned)R(gc_scan), (unsigned long long)R(gc_val), (unsigned long long)R(gc_new),
              R(gc_infix_off), R(gc_i), R(gc_j));
     }
     bool valid = q_pc == t->pc; unsigned next = valid ? t->pc + 1 : t->pc;
+#ifdef VM_UPSET
+    // An upset in one bit of one protected register (or of its check bits) in three cycles out of four; with a second
+    // argument, that many bits of one word, once.  What it does must not show in the trace.
+    static const int width[20] = {24, 36, 36, 8, 15, 15, 18, 7, 36, 19, 19, 19, 19, 19, 19, 19, 16, 16, 16, 3};
+    static unsigned long long rnd = 88172645463325252ULL;
+    auto next_rnd = [&] { rnd ^= rnd << 13; rnd ^= rnd >> 7; rnd ^= rnd << 17; return (unsigned)(rnd >> 20); };
+    t->upset_reg = 31; t->upset_q = 0; t->upset_c = 0; t->upset_m = 0;
+    static const int multi = argc > 2 ? atoi(argv[2]) : 0; static const char *seed = getenv("UPSET_SEED");
+    if (seed) { rnd ^= strtoull(seed, 0, 0) * 0x9E3779B97F4A7C15ULL; seed = 0; }
+    static const bool mem = getenv("UPSET_MEM") != nullptr;  // instead, one bit of one word written to memory
+    if (mem && c == 1000 + (long)(rnd % 400)) { t->upset_m = 1ULL << (next_rnd() % 36); upsets++; }
+    if (!mem && started && (multi ? c == 2000 : next_rnd() % 4 != 0)) {
+      int r = next_rnd() % 20, w = width[r]; t->upset_reg = r;
+      for (int left = multi ? multi : 1; left;) {
+        int b = next_rnd() % (w + (multi ? 0 : 7));
+        if (b < w ? (t->upset_q >> b & 1) : (t->upset_c >> (b - w) & 1)) continue;
+        if (b < w) t->upset_q |= 1ULL << b; else t->upset_c |= 1 << (b - w);
+        left--; upsets++;
+      }
+    }
+#endif
     t->code_rdata = q; t->code_valid = valid; t->code_oob = q_pc >= code.size();
     tick(); q = next < code.size() ? code[next] : 0xDEADBEEF; q_pc = next;
   }
