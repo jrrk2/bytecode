@@ -36,7 +36,7 @@ theorem Ev.mono {r : Rtl} {P Q : Rtl → Prop} (h : Ev code size r P) (g : ∀ r
   h.trans fun r' hr => .here (g r' hr)
 
 /-- What the collector never touches: the interrupted instruction, and where the halves are. -/
-def kept (r : Rtl) := (r.opcode, r.imm, r.imm2, r.nvars, r.offset, r.alloc_wosize, r.alloc_tag, r.pc, r.sp, r.extra_args, r.gc.need,
+def kept (r : Rtl) := (r.opcode, r.imm, r.imm2, r.nvars, r.offset, r.alloc_wosize, r.alloc_tag, r.pc, r.sp, r.extra_args, r.trapsp, r.gc.need,
   r.gc.heap_lo, r.gc.semi, r.gc.from_lo, r.gc.to_lo)
 /-- What forwarding one pointer does not touch. -/
 def frameG (r : Rtl) := (kept r, r.accu, r.env, r.stack_mem, r.globals_mem, r.gc.phase, r.gc.i, r.gc.scan, r.gc.j, r.gc.scan_size, r.gc.return_to_scan)

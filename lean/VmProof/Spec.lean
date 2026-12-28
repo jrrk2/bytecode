@@ -62,6 +62,7 @@ inductive Op
   | makeblock | makeblock1 | makeblock2 | makeblock3
   | atom0 | atom | pushatom0 | pushatom
   | switch | check_signals
+  | pushtrap | poptrap | raise
   deriving DecidableEq, Repr
 
 /-- Opcode numbers, from OCaml 4.14's instruct.h. -/
@@ -92,6 +93,8 @@ def decode (b : BitVec 8) : Option Op :=
   | 73 => some (.setfield (some 0)) | 74 => some (.setfield (some 1)) | 75 => some (.setfield (some 2)) | 76 => some (.setfield (some 3))
   | 77 => some (.setfield none)
   | 84 => some .branch | 85 => some .branchif | 86 => some .branchifnot
+  | 89 => some .pushtrap | 90 => some .poptrap
+  | 91 => some .raise | 146 => some .raise | 147 => some .raise       -- RERAISE, RAISE_NOTRACE: this machine keeps no backtrace
   | 87 => some .switch | 88 => some .boolnot | 92 => some .check_signals
   | 99 => some (.const 0) | 100 => some (.const 1) | 101 => some (.const 2) | 102 => some (.const 3)
   | 103 => some .constint
@@ -114,12 +117,16 @@ def decode (b : BitVec 8) : Option Op :=
 
 abbrev Code := BitVec 24 → BitVec 32
 
+/-- trapsp when no handler is installed: the top of the stack. -/
+def noTrap : BitVec 15 := 32767
+
 /-- The registers and memories of interp.c.  `extra` is extra_args, which this machine keeps in 8 bits. -/
 structure Spec where
   pc : BitVec 24
   accu : Value
   env : Value
   extra : BitVec 8
+  trap : BitVec 15              -- trapsp: the innermost trap frame, or `noTrap`
   sp : BitVec 15
   stack : BitVec 15 → Value
   globals : BitVec 13 → Value
@@ -129,7 +136,7 @@ structure Spec where
 
 inductive Outcome
   | next (s : Spec)
-  | zeroDivide (s : Spec)     -- Division_by_zero is to be raised, from this state
+  | uncaught (s : Spec)       -- an exception, in accu, has been raised, and there is no handler: the machine stops
   | heapFull                  -- the collector must run first
   | stuck                     -- not defined by OCaml, or outside this specification
 
@@ -224,6 +231,17 @@ def Spec.ret (s : Spec) : Outcome :=
     else .stuck
   | _, _ => .stuck
 
+/-- Raise the exception in accu: the stack goes back to the innermost trap frame, which is
+handler, the frame below it, environment, extra_args. -/
+def Spec.raise (s : Spec) : Outcome :=
+  if s.trap = noTrap then .uncaught s
+  else match s.stack s.trap, s.stack (s.trap + 1), s.stack (s.trap + 3) with
+    | .code p, .int t, .int x =>
+      if x.toNat < 256 ∧ t.toNat < 2 ^ 15 then
+        .next { s with pc := p, trap := t.setWidth 15, env := s.stack (s.trap + 2), extra := x.setWidth 8, sp := s.trap + 4 }
+      else .stuck
+    | _, _, _ => .stuck
+
 /-- A new block at `hp`, of `size` fields `f 0`, `f 1`, ...; accu points to it. -/
 def Spec.alloc (s : Spec) (size : Nat) (tag : BitVec 8) (f : Nat → Cell) (k : Spec → Outcome) : Outcome :=
   if size ≥ 65536 then .stuck
@@ -260,7 +278,7 @@ def exec (code : Code) (s : Spec) : Op → Outcome
     match s.accu, s.stack s.sp with
     | .int x, .int y =>
       if (b = .div ∨ b = .mod) ∧ y = 0 then
-        .zeroDivide { s with pc := s.pc + 1, sp := s.sp + 1 }
+        Spec.raise { s with pc := s.pc + 1, sp := s.sp + 1, accu := s.globals 5 }     -- Division_by_zero
       else match b.eval x y with
         | some r => .next { s with pc := s.pc + 1, accu := .int r, sp := s.sp + 1 }
         | none => .stuck
@@ -272,7 +290,11 @@ def exec (code : Code) (s : Spec) : Op → Outcome
       | .eq => .next { s with pc := s.pc + 1, accu := bool false, sp := s.sp + 1 }
       | .neq => .next { s with pc := s.pc + 1, accu := bool true, sp := s.sp + 1 }
       | _ => .stuck
-    | _, _ => .stuck                                 -- the machine compares boxed floats here
+    | .block a, .block b => match c, s.heap a with   -- the same block?  (The machine compares boxed floats as numbers: not covered.)
+      | .eq, .hdr _ tag => if tag ≠ 253#8 then .next { s with pc := s.pc + 1, accu := bool (a = b), sp := s.sp + 1 } else .stuck
+      | .neq, .hdr _ tag => if tag ≠ 253#8 then .next { s with pc := s.pc + 1, accu := bool (a ≠ b), sp := s.sp + 1 } else .stuck
+      | _, _ => .stuck
+    | _, _ => .stuck
   | .neg => match s.accu with
     | .int x => .next { s with pc := s.pc + 1, accu := .int (-x) }
     | _ => .stuck
@@ -437,6 +459,13 @@ def exec (code : Code) (s : Spec) : Op → Outcome
       | _ => .stuck
     | _ => .stuck
   | .check_signals => .next { s with pc := s.pc + 1 }
+  | .pushtrap =>
+    .next { s with pc := s.pc + 2, sp := s.sp - 4, trap := s.sp - 4,
+                   stack := lay s.stack (s.sp - 4) 4 (ofList [.code (target (s.pc + 1) (code (s.pc + 1))), .int (s.trap.setWidth 31), s.env, .int (s.extra.setWidth 31)]) }
+  | .poptrap => match s.stack (s.sp + 1) with
+    | .int t => if t.toNat < 2 ^ 15 then .next { s with pc := s.pc + 1, trap := t.setWidth 15, sp := s.sp + 4 } else .stuck
+    | _ => .stuck
+  | .raise => Spec.raise { s with pc := s.pc + 1 }
 where
   /-- A built-in number, or the word after the opcode; and the next instruction's address. -/
   operand (k : Option (BitVec 32)) : BitVec 32 × BitVec 24 :=

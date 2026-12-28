@@ -3,7 +3,7 @@
 `phrase_on_rtl` (`../lean/Compiler/Hardware.lean`): take a phrase, `e`, `let x = e` or `let rec f ... = e and ...`, that the code generator
 accepts, and code memory holding what it emitted.  When the phrase is called, then after some number of clock cycles **and garbage
 collections** the RTL holds a state in which the phrase has returned the value the source means, with the records and the
-globals as the source says; or it raises Division_by_zero; or it is at the RAISE of Match_failure (`Failed`); or, if the phrase never ends, it runs on for ever.  The exceptions are
+globals as the source says; or it is at the division that raises Division_by_zero (`DivZero`), or at the RAISE of Match_failure (`Failed`); or, if the phrase never ends, it runs on for ever.  The exceptions are
 in `Stopped`: memory runs out (S_OUT_OF_MEMORY), the stack runs out (S_STACK_OVERFLOW), or more than 256 arguments are waiting to be taken,
 which the machine's 8-bit extra_args cannot count.  `phrase_must` is the same for the bytecode specification.
 
@@ -12,7 +12,7 @@ which the machine's 8-bit extra_args cannot count.  `phrase_must` is the same fo
 | 1 | integers, booleans, variables, operators, `let`, `if`, `&&`, `\|\|`, `;`, `while`, `for`, fields and references that exist already; the whole emitter with its merges | done |
 | 2 | functions of any number of arguments, closures, partial and over-application, tail calls, `let rec ... and ...`; collections at any allocation | done |
 | 3 | making records and copies of them (`{ r with ... }`), `ref`, tuples, constructors, lists; `match` with nested patterns and `when` | done |
-| 4 | exceptions and `try`; arrays | |
+| 4 | exceptions and `try`; arrays | the machine's part, handlers and raising, is proved (`../lean/VmProof/`); the compiler's is not yet |
 
 Two things that the RTL proof left open are proved here for compiled code: that the heap is well formed (`Sound`) whenever the collector
 starts, and that **a program cannot tell that its blocks have moved** (`moved_ok`).
@@ -32,7 +32,7 @@ Not covered: step 4, floats, strings, externals; the tokenizer, the parser and t
 | `Main.lean` | every expression (`all_correct`) and every call, however deep (`all_apply`) |
 | `Phrase.lean`, `Hardware.lean` | phrases, with the bodies set aside; the RTL |
 
-To trust `phrase_on_rtl`, read `Source.lean`, `Phrase.eval`, `Phrase.ok`, `Called`, `Returned`, `Failed`, `Ok`, `Stopped`, and the RTL proof's `Spec.lean` and `Rtl.lean`.
+To trust `phrase_on_rtl`, read `Source.lean`, `Phrase.eval`, `Phrase.ok`, `Called`, `Returned`, `DivZero`, `Failed`, `Ok`, `Stopped`, and the RTL proof's `Spec.lean` and `Rtl.lean`.
 
 Conditions: fewer than 256 parameters in a function and arguments in a call, fewer than 65,000 variables captured, fewer than 65,536 fields in a
 block and constant constructors in a type, at most 246 constructors with arguments (comp.ml does not check that last one), globals below slot 8192, code

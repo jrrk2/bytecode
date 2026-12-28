@@ -58,7 +58,7 @@ theorem two_ok {e1 e2 : Expr} (h1 : Correct F ap N e1) (h2 : Correct F ap N e2) 
     · unfold Room at *; show 256 ≤ (υ.sp + 1).toNat; rw [add_one (by have := k1.sp; omega)]; omega
     · exact (k1.trans (kp.trans k2)).pop (m := 0) (n := 1) (add_one (by have := k1.sp; omega)) rfl rfl rfl
     · rw [add_one (by have := k1.sp; omega)]; omega
-  | divZero => rw [hb] at B D; obtain ⟨z', st⟩ := B; exact D _ _ z' hj4 st rm4
+  | divZero => rw [hb] at B D; exact D _ _ hj4 B rm4
   | timeout => rw [hb] at B; exact B.elim
   | noMatch => rw [hb] at B; exact B.elim
   | wrong => rw [hb] at D; exact D.elim

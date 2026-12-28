@@ -1,7 +1,7 @@
-# The bytecode VM's RTL, proved in Lean: 120 of the 149 instructions, and the garbage collector
+# The bytecode VM's RTL, proved in Lean: 125 of the 149 instructions, and the garbage collector
 
 Two theorems say that `ocaml4142_vm_rtl` and its fetch unit do what the bytecode specification says, for pc, accu, env,
-extra_args, sp, hp, and every word of the stack, the globals and the heap:
+extra_args, trapsp, sp, hp, and every word of the stack, the globals and the heap:
 
 - `program_correct` (`Refine.lean`): any number of instructions, as long as the heap has room.
 - `program_with_collections` (`Resume.lean`): any number of instructions **and collections**, unless memory runs out.
@@ -15,6 +15,7 @@ The instructions:
     blocks     MAKEBLOCK MAKEBLOCK1-3 ATOM0 ATOM PUSHATOM0 PUSHATOM GETFIELD0-3 GETFIELD SETFIELD0-3 SETFIELD
     globals    GETGLOBAL PUSHGETGLOBAL SETGLOBAL GETGLOBALFIELD PUSHGETGLOBALFIELD
     control    BRANCH BRANCHIF BRANCHIFNOT SWITCH CHECK_SIGNALS BEQ BNEQ BLTINT BLEINT BGTINT BGEINT BULTINT BUGEINT
+    exceptions PUSHTRAP POPTRAP RAISE RERAISE RAISE_NOTRACE, and Division_by_zero, raised by DIVINT and MODINT
     integers   CONST0-3 CONSTINT PUSHCONST0-3 PUSHCONSTINT BOOLNOT ISINT NEGINT OFFSETINT EQ NEQ LTINT LEINT GTINT GEINT
                ADDINT SUBINT MULINT DIVINT MODINT ANDINT ORINT XORINT LSLINT LSRINT ASRINT
 
@@ -30,7 +31,7 @@ The collector (`collection_ok`, `Collection.lean`), with `gc.patch`:
 - the heap can be collected again afterwards (`moved_sound`), and the interrupted instruction is carried out
   (`instruction_after_collection`).
 
-Also `zero_divide_correct`: a division by zero reaches S_ZERO_DIVIDE in the right state.
+Also `uncaught_correct`: an exception for which there is no handler stops the machine, with the exception in accu.
 
 | File | |
 |---|---|
@@ -71,8 +72,8 @@ program can tell that its blocks have moved.
 - `Rtl.lean` is a transcription, tied to the RTL by testing: compiled OCaml programs, random ones, small heaps that force
   collections, and each allocating instruction with exactly the room it needs and a word less, compared on every
   clock cycle and in every word of memory (48 million cycles and 136 collections with FULL=1 and 25 seeds, all of
-  `coq_fact` included).  All 40 planted RTL bugs were caught (22 in the instructions, 18 in
-  the collector), after four that got through at first led to better programs.
+  `coq_fact` included).  All 47 planted RTL bugs were caught (29 in the instructions, 18 in
+  the collector), after six that got through at first led to better programs.
   **Rerun check.sh whenever the RTL changes.**
 - Conditions: pc inside the program, sp at least 256 (the overflow margin), and operands of the right kind.  The
   specification stops ("stuck") where OCaml defines nothing, and where this machine has limits: 256 arguments pending,
@@ -81,6 +82,6 @@ program can tell that its blocks have moved.
   so is proved; that the instructions do is not, only checked at every collection of every test run.
 - A collection moves blocks, so the program goes on from a state equal to the old one up to addresses.  That no
   instruction can tell the difference is not proved.
-- Not covered: exceptions, C calls (which can also start a collection), floats, strings and arrays, ULTINT, UGEINT, OFFSETREF,
-  VECTLENGTH, comparisons of two blocks.
+- Not covered: the exceptions that the hardware raises by itself (Stack_overflow, Out_of_memory, an index out of bounds), C calls (which can also start
+  a collection), floats, strings and arrays, ULTINT, UGEINT, OFFSETREF, VECTLENGTH, the order of two blocks (EQ and NEQ on them are covered).
 - The memories are ideal: a read returns the last write.

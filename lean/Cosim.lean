@@ -19,14 +19,15 @@ def Vm.St.name : St → String
   | .APPTERM3_READ_ARGS => "APPTERM3_READ_ARGS" | .APPTERM3_WRITE_ARGS => "APPTERM3_WRITE_ARGS" | .APPTERM_COPY => "APPTERM_COPY" | .APPTERM1_SETPC => "APPTERM1_SETPC" | .APPTERM2_SETPC => "APPTERM2_SETPC"
   | .APPTERM3_SETPC => "APPTERM3_SETPC" | .RETURN_READ_FRAME => "RETURN_READ_FRAME" | .RETURN_RESTORE => "RETURN_RESTORE" | .RESTART_HDR => "RESTART_HDR" | .RESTART_ARG => "RESTART_ARG"
   | .RESTART_ENV => "RESTART_ENV" | .ALLOC_HDR => "ALLOC_HDR" | .ALLOC_FIELD => "ALLOC_FIELD" | .ALLOC_DONE => "ALLOC_DONE" | .ALLOC_PUSH => "ALLOC_PUSH"
-  | .SWITCH_TAG => "SWITCH_TAG" | .SWITCH_JUMP => "SWITCH_JUMP" | .GC_START => "GC_START" | .GC_ROOT => "GC_ROOT" | .GC_ROOT_WB => "GC_ROOT_WB"
+  | .CMP_TAG => "CMP_TAG" | .SWITCH_TAG => "SWITCH_TAG" | .SWITCH_JUMP => "SWITCH_JUMP" | .GC_START => "GC_START" | .GC_ROOT => "GC_ROOT" | .GC_ROOT_WB => "GC_ROOT_WB"
   | .GC_FWD => "GC_FWD" | .GC_COPY => "GC_COPY" | .GC_MARK => "GC_MARK" | .GC_SCAN => "GC_SCAN" | .GC_SCAN_FIELD => "GC_SCAN_FIELD"
-  | .GC_SCAN_WB => "GC_SCAN_WB" | .GC_DONE => "GC_DONE" | .GC_VERIFY => "GC_VERIFY" | .GC_CHECK => "GC_CHECK" | .ZERO_DIVIDE => "ZERO_DIVIDE" | .STACK_OVERFLOW => "STACK_OVERFLOW" | .BOUND_ERROR => "BOUND_ERROR"
+  | .GC_SCAN_WB => "GC_SCAN_WB" | .GC_DONE => "GC_DONE" | .GC_VERIFY => "GC_VERIFY" | .GC_CHECK => "GC_CHECK" | .PUSHTRAP_WRITE_FRAME => "PUSHTRAP_WRITE_FRAME" | .POPTRAP => "POPTRAP"
+  | .RAISE_ENTER => "RAISE_ENTER" | .RAISE_READ => "RAISE_READ" | .RAISE_FRAME => "RAISE_FRAME" | .UNCAUGHT => "UNCAUGHT" | .ZERO_DIVIDE => "ZERO_DIVIDE" | .STACK_OVERFLOW => "STACK_OVERFLOW" | .BOUND_ERROR => "BOUND_ERROR"
   | .OUT_OF_MEMORY => "OUT_OF_MEMORY" | .OUTSIDE => "OUTSIDE"
 
 /-- The states this model does not follow. -/
 def Vm.St.isEnd : St → Bool
-  | .OUTSIDE | .ZERO_DIVIDE | .BOUND_ERROR | .STACK_OVERFLOW | .OUT_OF_MEMORY => true
+  | .OUTSIDE | .UNCAUGHT | .BOUND_ERROR | .STACK_OVERFLOW | .OUT_OF_MEMORY => true
   | _ => false
 
 /-! The memories are functions.  So that long runs do not pile up closures they are turned back into tables now and
@@ -187,11 +188,11 @@ partial def loop (out : IO.FS.Stream) (code : Code) (size : Nat) (y : Sys) (s : 
     -- a run that ends in the collector or the exception must end there in the specification too
     let agree := match r.state, Spec.step code s with
       | .OUT_OF_MEMORY, .heapFull => true
-      | .ZERO_DIVIDE, .zeroDivide s' => r.pc = s'.pc && r.accu = enc s'.accu && r.sp = s'.sp
+      | .UNCAUGHT, .uncaught s' => r.pc = s'.pc && r.accu = enc s'.accu && r.sp = s'.sp
       | .OUTSIDE, .stuck => true
       | _, _ => false
     return { instrs := n, gcs := g, bad := bad + (if agree then 0 else 1) + (if r.state = .OUT_OF_MEMORY || t.ok then 0 else 1), ended := St.name r.state }
-  out.putStrLn s!"{St.name r.state} {r.pc.toNat} {r.accu.toNat} {r.env.toNat} {r.sp.toNat} {r.hp.toNat} {r.extra_args.toNat} {r.imm.toNat} {r.nvars.toNat} {r.offset.toNat} {r.alloc_wosize.toNat} {r.alloc_tag.toNat} {if r.rd_phase then 1 else 0} {r.gc.free.toNat} {r.gc.scan.toNat} {r.gc.val.toNat} {r.gc.new.toNat} {r.gc.infix_off.toNat} {r.gc.i.toNat} {r.gc.j.toNat}"
+  out.putStrLn s!"{St.name r.state} {r.pc.toNat} {r.accu.toNat} {r.env.toNat} {r.sp.toNat} {r.hp.toNat} {r.extra_args.toNat} {r.imm.toNat} {r.nvars.toNat} {r.offset.toNat} {r.alloc_wosize.toNat} {r.alloc_tag.toNat} {if r.rd_phase then 1 else 0} {r.gc.free.toNat} {r.gc.scan.toNat} {r.gc.val.toNat} {r.gc.new.toNat} {r.gc.infix_off.toNat} {r.gc.i.toNat} {r.gc.j.toNat} {r.trapsp.toNat}"
   let y' := cycle code size y
   let fresh (r : Rtl) : Touched := { lo := 32768, hi := 0, hp := r.hp.toNat, fields := [], globals := [], stackAt := [] }
   let inGc := r.state matches .GC_ROOT | .GC_ROOT_WB | .GC_FWD | .GC_COPY | .GC_MARK | .GC_SCAN | .GC_SCAN_FIELD | .GC_SCAN_WB | .GC_VERIFY | .GC_CHECK
@@ -211,7 +212,7 @@ partial def loop (out : IO.FS.Stream) (code : Code) (size : Nat) (y : Sys) (s : 
     let r' := y'.vm
     match Spec.step code s with
     | .next s' =>
-      let ok := r'.pc = s'.pc && r'.accu = enc s'.accu && r'.env = enc s'.env && r'.extra_args = s'.extra && r'.sp = s'.sp
+      let ok := r'.pc = s'.pc && r'.accu = enc s'.accu && r'.env = enc s'.env && r'.extra_args = s'.extra && r'.trapsp = s'.trap && r'.sp = s'.sp
         && r'.hp = s'.hp && r'.stack_mem r'.sp = enc (s'.stack s'.sp)
       let bad := if ok then bad else bad + 1
       if n % every = every - 1 then
@@ -221,7 +222,7 @@ partial def loop (out : IO.FS.Stream) (code : Code) (size : Nat) (y : Sys) (s : 
     | _ => IO.eprintln s!"the specification has nothing for pc {s.pc.toNat}"; return { instrs := n, gcs := g, bad := bad + 1, ended := "STUCK" }
   else loop out code size y' s t d n g bad
 
-def start (sp : BitVec 15) (hp : BitVec 18) (limit : BitVec 19) (g : Gc) (t : Tables) : Rtl where
+def start (sp trap : BitVec 15) (hp : BitVec 18) (limit : BitVec 19) (g : Gc) (t : Tables) : Rtl where
   state := .FETCH
   pc := 0
   opcode := .neg
@@ -232,6 +233,7 @@ def start (sp : BitVec 15) (hp : BitVec 18) (limit : BitVec 19) (g : Gc) (t : Ta
   accu := Val_int 0
   env := 0
   extra_args := 0
+  trapsp := trap
   sp := sp
   hp := hp
   hp_limit := limit
@@ -265,6 +267,7 @@ def start (sp : BitVec 15) (hp : BitVec 18) (limit : BitVec 19) (g : Gc) (t : Ta
   temp_return_env := 0
   temp_extra_args := 0
   temp_index := 0
+  cmp_negate := false
   op_cycle_count := 0
   restart_n := 0
   alloc_wosize := 0
@@ -310,8 +313,8 @@ def main (args : List String) : IO UInt32 := do
   let gc : Gc := { heap_lo := g 4, semi := g 5, from_lo := g 6, to_lo := 0, free := 0, scan := 0, obj := 0, new_idx := 0, val := 0
                    new := 0, hdr := 0, size := 0, rd := 0, wr := 0, j := 0, scan_size := 0, copy_valid := false, mark_second := false
                    i := 0, need := 0, phase := 0, return_to_scan := false, infix_off := 0, hm_rd_b := 0, chk_ph := 0, chk_idx := 0, chk_f := 0, chk_size := 0, chk_i := 0 }
-  let y : Sys := { vm := start (BitVec.ofNat 15 sp) (BitVec.ofNat 18 hp) (BitVec.ofNat 19 limit) gc t, code_q := code qpc, code_q_pc := qpc }
-  let s : Spec := { pc := 0, accu := .int 0, env := .block 0, extra := 0, sp := BitVec.ofNat 15 sp, hp := BitVec.ofNat 18 hp,
+  let y : Sys := { vm := start (BitVec.ofNat 15 sp) (BitVec.ofNat 15 nums[7]!) (BitVec.ofNat 18 hp) (BitVec.ofNat 19 limit) gc t, code_q := code qpc, code_q_pc := qpc }
+  let s : Spec := { pc := 0, accu := .int 0, env := .block 0, extra := 0, trap := BitVec.ofNat 15 nums[7]!, sp := BitVec.ofNat 15 sp, hp := BitVec.ofNat 18 hp,
                     limit := BitVec.ofNat 19 limit, stack := ofTable (.int 0) t.ss, heap := ofTable (.raw 0) t.hs,
                     globals := ofTable (.int 0) t.gs }
   let r ← loop (← IO.getStdout) code words.size y s t { lo := 32768, hi := 0, hp := hp, fields := [], globals := [], stackAt := [] } 0 0 0

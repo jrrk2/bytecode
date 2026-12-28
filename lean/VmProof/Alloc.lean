@@ -338,7 +338,7 @@ theorem Does.after {n b : Nat} {s : Spec} {r : Rtl} {P : Rtl → Prop} {o : Outc
   cases o with
   | stuck => trivial
   | next s' => exact go _ g
-  | zeroDivide s' => exact go _ g
+  | uncaught s' => exact go _ g
   | heapFull => exact go _ g
 
 /-- From S_EXEC, an instruction whose specification is `alloc` of the plan's block. -/
@@ -422,13 +422,13 @@ theorem makeblock_ok' (s t : Spec) (n : Nat) (tag : BitVec 32) (j r : Rtl) (hst 
     · unfold Spec.alloc; rw [if_pos (by omega)]; trivial
 
 theorem makeblock1_ok (s : Spec) (j : Rtl) : Does code size none s (atExec code s .makeblock1 j) (exec code s .makeblock1) :=
-  makeblock_ok' s { s with pc := s.pc + 2 } 1 _ j _ rfl rfl ⟨s.pc + 2, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun _ => rfl) rfl rfl rfl
+  makeblock_ok' s { s with pc := s.pc + 2 } 1 _ j _ rfl rfl ⟨s.pc + 2, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun _ => rfl) rfl rfl rfl
 theorem makeblock2_ok (s : Spec) (j : Rtl) : Does code size none s (atExec code s .makeblock2 j) (exec code s .makeblock2) :=
-  makeblock_ok' s { s with pc := s.pc + 2 } 2 _ j _ rfl rfl ⟨s.pc + 2, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun _ => rfl) rfl rfl rfl
+  makeblock_ok' s { s with pc := s.pc + 2 } 2 _ j _ rfl rfl ⟨s.pc + 2, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun _ => rfl) rfl rfl rfl
 theorem makeblock3_ok (s : Spec) (j : Rtl) : Does code size none s (atExec code s .makeblock3 j) (exec code s .makeblock3) :=
-  makeblock_ok' s { s with pc := s.pc + 2 } 3 _ j _ rfl rfl ⟨s.pc + 2, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun _ => rfl) rfl rfl rfl
+  makeblock_ok' s { s with pc := s.pc + 2 } 3 _ j _ rfl rfl ⟨s.pc + 2, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun _ => rfl) rfl rfl rfl
 theorem makeblock_ok (s : Spec) (j : Rtl) : Does code size none s (atExec code s .makeblock j) (exec code s .makeblock) := by
-  refine makeblock_ok' s { s with pc := s.pc + 3 } (code (s.pc + 1)).toNat _ j _ rfl rfl ⟨s.pc + 3, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun h => ?_) rfl rfl ?_
+  refine makeblock_ok' s { s with pc := s.pc + 3 } (code (s.pc + 1)).toNat _ j _ rfl rfl ⟨s.pc + 3, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun h => ?_) rfl rfl ?_
   · show (code (s.pc + 1) + 1#32).toNat = _
     rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
   · simp only [hdrF, blockPlan, Plan.regs, ofNat_toNat]; rfl

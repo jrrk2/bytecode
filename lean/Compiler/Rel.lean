@@ -166,6 +166,9 @@ theorem Tail.names {bs : List Val} {env' : List String} (h : Tail W0 σ0 q bs en
 
 /-! ### How an evaluation may end -/
 
+/-- The next instruction raises Division_by_zero, which is in global 5: the stack goes back to the innermost handler (`Spec.raise`). -/
+def DivZero (F : Mem) (y : Spec) : Prop := ∃ z, z.accu = z.globals 5 ∧ Step F y (Spec.raise z)
+
 /-- The machine is about to raise Match_failure, as comp.ml does: it is at a RAISE, with a new block in the accumulator that holds the exception (which the
 bootstrap has put in global 7) and an argument, 0. -/
 def Failed (F : Mem) (y : Spec) : Prop := ∃ c b, y.pc = loc c ∧ F.get c = some (word (91 : Nat)) ∧ y.accu = .block b ∧ y.heap b = .hdr 2 0 ∧
@@ -175,7 +178,7 @@ def Failed (F : Mem) (y : Spec) : Prop := ∃ c b, y.pc = loc c ∧ F.get c = so
 later); and so on.  Nothing is claimed for a program that means nothing. -/
 def Ends (F : Mem) (P : Nat → Spec → Prop) (N : Nat) (Q : Val → Store → Spec → Prop) (k : Nat) : Res → Prop
   | .val v μ => ∀ j y, k ≤ j → Q v μ y → Must F P j y
-  | .divZero => ∀ j y z, k ≤ j → Step F y (.zeroDivide z) → Room y → Must F P j y
+  | .divZero => ∀ j y, k ≤ j → DivZero F y → Room y → Must F P j y
   | .noMatch => ∀ j y, k ≤ j → Failed F y → Must F P j y
   | .timeout => ∀ j y, k + N ≤ j → Must F P j y
   | .wrong => False
@@ -185,7 +188,7 @@ variable {P : Nat → Spec → Prop} {N : Nat} {Q Q' : Val → Store → Spec �
 theorem Ends.mono {k' N' : Nat} (h : Ends F P N Q k r) (l : k ≤ k') (l' : k + N ≤ k' + N') : Ends F P N' Q k' r := by
   cases r with
   | val v μ => exact fun j y hj hq => h j y (by omega) hq
-  | divZero => exact fun j y z hj hs => h j y z (by omega) hs
+  | divZero => exact fun j y hj hs => h j y (by omega) hs
   | noMatch => exact fun j y hj hs => h j y (by omega) hs
   | timeout => exact fun j y hj => h j y (by omega)
   | wrong => exact h

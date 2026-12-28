@@ -15,6 +15,7 @@ structure Moved (s s' : Spec) (f : Half) (to_ : Nat) (L : List Nat) : Prop where
   pc : s'.pc = s.pc
   sp : s'.sp = s.sp
   extra : s'.extra = s.extra
+  trap : s'.trap = s.trap
   accu : s'.accu = forward s f to_ L s.accu
   env : s'.env = forward s f to_ L s.env
   /-- the live stack: from sp to the word below the top, which is never used -/
@@ -111,11 +112,12 @@ theorem collection_ok (so : Sound s f B) {r : Rtl} (hr : At .GC_START s r) (sp :
     refine ⟨rfl, rfl, rfl, rfl, ⟨sp.semi, sp.from_lo, rfl, rfl, ?_, Nat.le_refl _, fun _ h => by cases h⟩⟩
     show Mem s f to_ B [] to_ r.heap_mem
     rw [hmem]; exact Mem.start ..
-  have k1 : kept r1 = (r.opcode, r.imm, r.imm2, r.nvars, r.offset, r.alloc_wosize, r.alloc_tag, s.pc, s.sp, s.extra, r.gc.need,
+  have k1 : kept r1 = (r.opcode, r.imm, r.imm2, r.nvars, r.offset, r.alloc_wosize, r.alloc_tag, s.pc, s.sp, s.extra, s.trap, r.gc.need,
       r.gc.heap_lo, r.gc.semi, r.gc.from_lo, BitVec.ofNat 19 to_) := by
     have e1 : r.pc = s.pc := by rw [hj]; rfl
     have e2 : r.extra_args = s.extra := by rw [hj]; rfl
-    simp only [kept, r1, e1, e2, hsp]
+    have e3 : r.trapsp = s.trap := by rw [hj]; rfl
+    simp only [kept, r1, e1, e2, e3, hsp]
   -- the roots
   refine (reg_root so hv at0 s.accu (.inl ⟨rfl, by show r.accu = _; rw [hj]; rfl⟩) so.accu (fun b e hb => .accu e hb)).trans ?_
   rintro r2 ⟨M1, at1, b1, a1, e1, kk1, st1, gl1, i1, sc1⟩
@@ -168,11 +170,11 @@ theorem collection_ok (so : Sound s f B) {r : Rtl} (hr : At .GC_START s r) (sp :
   have fS := fS.trans fr6
   simp only [frameS, Prod.mk.injEq] at fS
   obtain ⟨kk7, a7, e7, st7', gl7⟩ := fS
-  have K : kept r7 = (r.opcode, r.imm, r.imm2, r.nvars, r.offset, r.alloc_wosize, r.alloc_tag, s.pc, s.sp, s.extra, r.gc.need,
+  have K : kept r7 = (r.opcode, r.imm, r.imm2, r.nvars, r.offset, r.alloc_wosize, r.alloc_tag, s.pc, s.sp, s.extra, s.trap, r.gc.need,
       r.gc.heap_lo, r.gc.semi, r.gc.from_lo, BitVec.ofNat 19 to_) := by
     rw [kk7]; show kept r5 = _; rw [kk5, kk4, kk2, kk1, k1]
   simp only [kept, Prod.mk.injEq] at K
-  obtain ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15⟩ := K
+  obtain ⟨p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16⟩ := K
   have hmem7 : ∀ x : BitVec 18, r7.heap_mem x = encCell (newCell s f to_ L c6.mem.nodup r6.heap_mem x.toNat) := by
     intro x
     have hx := x.isLt
@@ -205,7 +207,7 @@ theorem collection_ok (so : Sound s f B) {r : Rtl} (hr : At .GC_START s r) (sp :
     limit := BitVec.ofNat 19 (to_ + f.semi) }
   have hA15 : ∀ i, i < 2 ^ 15 → (BitVec.ofNat 15 i).toNat = i := fun i hi => by rw [BitVec.toNat_ofNat]; omega
   have moved : Moved s s' f to_ L := by
-    refine { pc := rfl, sp := rfl, extra := rfl, accu := rfl, env := rfl, stack := ?_, globals := fun i _ => rfl, block := ?_, const := ?_
+    refine { pc := rfl, sp := rfl, extra := rfl, trap := rfl, accu := rfl, env := rfl, stack := ?_, globals := fun i _ => rfl, block := ?_, const := ?_
              live := ?_, nodup := c6.mem.nodup, hp := ?_, limit := ?_ }
     · intro i h1 h2
       show (if _ then _ else _) = _
@@ -226,18 +228,18 @@ theorem collection_ok (so : Sound s f B) {r : Rtl} (hr : At .GC_START s r) (sp :
     · show (BitVec.ofNat 18 _).toNat = _; exact A_toNat (by omega)
     · show (BitVec.ofNat 19 _).toNat = _; rw [BitVec.toNat_ofNat]; omega
   have hcond : (r7.gc.to_lo.setWidth 32 + r7.gc.semi.setWidth 32 < r7.gc.free.setWidth 32 + r7.gc.need) = (f.semi < tot (bsize s) L + r.gc.need.toNat) := by
-    rw [p15, p13, sp.semi, hfree7, c6.free, p11]
+    rw [p16, p14, sp.semi, hfree7, c6.free, p12]
     refine propext ?_
     rw [BitVec.lt_def]; simp only [BitVec.toNat_setWidth, BitVec.toNat_add, BitVec.toNat_ofNat]; omega
-  have elim : r7.gc.to_lo + r7.gc.semi = BitVec.ofNat 19 (to_ + f.semi) := by rw [p15, p13, sp.semi]; bv_omega
+  have elim : r7.gc.to_lo + r7.gc.semi = BitVec.ofNat 19 (to_ + f.semi) := by rw [p16, p14, sp.semi]; bv_omega
   refine Ev.step_done st7 (r1 := { r7 with
       rd_phase := false
       gc := { r7.gc with from_lo := BitVec.ofNat 19 to_ }
       hp := BitVec.ofNat 18 (to_ + tot (bsize s) L)
       hp_limit := BitVec.ofNat 19 (to_ + f.semi)
       state := if f.semi < tot (bsize s) L + r.gc.need.toNat then .OUT_OF_MEMORY else .EXEC })
-    (by simp only [step, vm_edge, gc_edge, st7, hcond, elim]; rw [hfree7, c6.free, ofNat19, p15]) (.here ⟨s', L, moved, ?_, ?_, p12, p13, rfl⟩)
-  · refine At.intro rfl rfl p8 ?_ ?_ p10 p9 rfl rfl ?_ ?_ (funext hmem7)
+    (by simp only [step, vm_edge, gc_edge, st7, hcond, elim]; rw [hfree7, c6.free, ofNat19, p16]) (.here ⟨s', L, moved, ?_, ?_, p13, p14, rfl⟩)
+  · refine At.intro rfl rfl p8 ?_ ?_ p10 p9 rfl rfl ?_ ?_ (funext hmem7) p11
     · show r7.accu = _; rw [a7]; show r5.accu = _; rw [a5, a4, a2, a1, List.nil_append, f1]
     · show r7.env = _; rw [e7]; show r5.env = _; rw [e5, e4, e2, List.nil_append, f2]
     · show r7.stack_mem = _; rw [st7']; show r5.stack_mem = _

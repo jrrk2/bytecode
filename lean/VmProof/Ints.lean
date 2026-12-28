@@ -43,12 +43,12 @@ theorem bin_ok (s : Spec) (j : Rtl) (b : Bin) : Does code size (some 35) s (atEx
       rename_i hz
       obtain ⟨hb, rfl⟩ := hz
       have h0 : (Int_val (enc (s.stack s.sp)) = 0#32) = True := by rw [hy]; decide
-      refine ⟨2, fun k e => by cases e; omega, ?_⟩
       rcases hb with rfl | rfl <;>
-      · norm; cyc
-        refine Reach.step rfl ?_
+      · refine Does.mono (k := 5 + 1 + 1 + 1 + 1) (.step rfl (.step rfl ?_)) (by omega)
         norm; simp only [h0, if_true]
-        finish
+        refine .step rfl (.step rfl ?_)
+        norm
+        exact raise_from (b := some 5) { s with pc := s.pc + 1, sp := s.sp + 1, accu := s.globals 5 } _ (At.intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl) (fun k e => by cases e; omega)
     · rename_i hz
       cases hev : b.eval x y with
       | none => trivial
@@ -128,6 +128,37 @@ theorem cmp_ok (s : Spec) (j : Rtl) (c : Cmp) : Does code size (some 35) s (atEx
   · rename_i y hy hn
     refine ne (fun e => ?_) (by rw [hy, enc_bit0 (.int y)]; simp)
     exact hn y (by rw [e, hy])
+  · rename_i a b ha hb
+    have hbit : ((enc s.accu).getLsbD 0 || (enc (s.stack s.sp)).getLsbD 0) = false := by rw [ha, hb, enc_bit0, enc_bit0]; rfl
+    have same : (enc s.accu == enc (s.stack s.sp)) = decide (a = b) := by rw [enc_beq, ha, hb]; simp
+    split
+    · rename_i n tag hh
+      split
+      · rename_i ht
+        have e1 : (hdr_tag (encCell (s.heap (Heap_index_of_ptr (enc s.accu)))) = 253#8) = False := by rw [ha, Heap_index_enc, hh, hdr_tag_enc]; exact eq_false ht
+        refine .next 4 (by omega) ?_
+        norm; cyc
+        refine Reach.step rfl ?_
+        norm; simp only [hbit, Bool.not_false, Bool.and_true, if_true]
+        cyc; refine Reach.step rfl ?_
+        norm; simp only [e1, if_false, same, Bool.false_bne, Bool.false_xor]
+        finish
+        exact ite'_eq _
+      · trivial
+    · rename_i n tag hh
+      split
+      · rename_i ht
+        have e1 : (hdr_tag (encCell (s.heap (Heap_index_of_ptr (enc s.accu)))) = 253#8) = False := by rw [ha, Heap_index_enc, hh, hdr_tag_enc]; exact eq_false ht
+        refine .next 4 (by omega) ?_
+        norm; cyc
+        refine Reach.step rfl ?_
+        norm; simp only [hbit, Bool.not_false, Bool.and_true, if_true]
+        cyc; refine Reach.step rfl ?_
+        norm; simp only [e1, if_false, same, Bool.true_bne, Bool.true_xor]
+        finish
+        rw [ite'_eq]; congr 2; simp
+      · trivial
+    · trivial
   · trivial
 
 theorem neg_ok (s : Spec) (j : Rtl) : Does code size (some 35) s (atExec code s .neg j) (exec code s .neg) := by
@@ -212,7 +243,7 @@ theorem switch_jump (t : Spec) (j : Rtl) (i : BitVec 24) (idx : W) (hi : idx.set
       { rep { t with pc := t.pc + i } j with
         state := .DONE, rd_phase := false, temp_index := idx, pc := t.pc + i - idx.setWidth 24 + (code (t.pc + i)).setWidth 24 } := by
     intro j
-    refine At.intro ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ <;> try exact rfl
+    refine At.intro ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ <;> try exact rfl
     simp only [hi, target]; bv_omega
   intro p
   by_cases hp : p = t.pc + i

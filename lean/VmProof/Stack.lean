@@ -9,7 +9,7 @@ variable {code : Code} {size : Nat}
 /-- What the machine must do from S_EXEC, in at most `b` cycles where a bound is claimed (`b = none`: it finishes). -/
 def Does (code : Code) (size : Nat) (b : Option Nat) (s : Spec) (r : Rtl) : Outcome → Prop
   | .next s' => ∃ n, (∀ k, b = some k → n ≤ k) ∧ Reach code size n r (At .DONE s')
-  | .zeroDivide s' => ∃ n, (∀ k, b = some k → n ≤ k) ∧ Reach code size n r (At .ZERO_DIVIDE s')
+  | .uncaught s' => ∃ n, (∀ k, b = some k → n ≤ k) ∧ Reach code size n r (At .UNCAUGHT s')
   | .heapFull => ∃ n, (∀ k, b = some k → n ≤ k) ∧ Reach code size n r (fun r => ∃ pc, At .GC_START { s with pc := pc } r)
   | .stuck => True
 
@@ -33,7 +33,7 @@ macro_rules
     | k + 1 => `(tactic| (cyc; cycs $(Lean.quote k)))
 /-- S_DONE: compare registers and memories; what is true by computation is closed. -/
 macro "finish" : tactic =>
-  `(tactic| (refine Reach.here (At.intro ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_) <;> try exact rfl))
+  `(tactic| (refine Reach.here (At.intro ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_) <;> try exact rfl))
 /-- `n` cycles, no decisions. -/
 macro "fixed " n:num : tactic => `(tactic| (refine Does.next $n (by omega) ?_; norm; cycs $n; finish))
 
@@ -204,7 +204,7 @@ theorem does_enter {b : Option Nat} {s t : Spec} {r : Rtl}
   cases ht : t.enter with
   | next s' => obtain ⟨p, rfl, hp⟩ := enter_ok ht; exact h p hp
   | stuck => trivial
-  | zeroDivide _ => unfold Spec.enter at ht; split at ht <;> cases ht
+  | uncaught _ => unfold Spec.enter at ht; split at ht <;> cases ht
   | heapFull => unfold Spec.enter at ht; split at ht <;> cases ht
 
 theorem push_retaddr_ok (s : Spec) (j : Rtl) :
@@ -323,6 +323,69 @@ theorem Does.mono {k l : Nat} {s : Spec} {r : Rtl} {o : Outcome} (h : Does code 
   cases o with
   | stuck => trivial
   | _ => obtain ⟨n, b, h⟩ := h; exact ⟨n, fun k' e => by cases e; have := b k rfl; omega, h⟩
+
+/-! ### Exceptions -/
+
+theorem trap_enc (t : BitVec 15) : (t.setWidth 35 ++ 1#1 : BitVec 36) = enc (.int (t.setWidth 31)) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [enc_int_bit, BitVec.getLsbD_append]
+  by_cases h : i = 0
+  · subst h; rfl
+  · rw [if_neg h, if_neg (by omega), BitVec.getLsbD_setWidth, BitVec.getLsbD_setWidth]
+    by_cases h2 : i - 1 < 31
+    · simp [h2, show i - 1 < 35 by omega]
+    · simp [h2, show i - 1 < 35 by omega, BitVec.getLsbD_of_ge t (i - 1) (by omega)]
+theorem trap_dec (t : BitVec 31) : (enc (.int t)).extractLsb' 1 15 = t.setWidth 15 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_extractLsb', enc_int_bit, BitVec.getLsbD_setWidth]
+  simp [hi, show 1 + i ≠ 0 by omega]
+
+theorem pushtrap_ok (s : Spec) (j : Rtl) : Does code size (some 35) s (atExec code s .pushtrap j) (exec code s .pushtrap) := by
+  fixed 5
+  refine frame4 s.stack (s.sp - 4) (s.sp - 3) (s.sp - 2) (s.sp - 1) _ _ _ _ _ ?_ (trap_enc _) rfl (Val_int_extra _) (by bv_omega) (by bv_omega) (by bv_omega)
+  show enc (.code _) = enc (.code _)
+  congr 2; rw [target]; bv_omega
+
+theorem poptrap_ok (s : Spec) (j : Rtl) : Does code size (some 35) s (atExec code s .poptrap j) (exec code s .poptrap) := by
+  simp only [exec]
+  split
+  · split
+    · rename_i t h _; fixed 3
+      show (enc (s.stack (s.sp + 1))).extractLsb' 1 15 = _; rw [h, trap_dec]
+    · trivial
+  · trivial
+
+/-- From S_RAISE_ENTER, with the exception in accu. -/
+theorem raise_from (s : Spec) (r : Rtl) (h : At .RAISE_ENTER s r) {b : Option Nat} (hb : ∀ k, b = some k → 5 ≤ k) {s0 : Spec} : Does code size b s0 r (Spec.raise s) := by
+  obtain ⟨j, rfl⟩ := h
+  unfold Spec.raise
+  split
+  · next ht =>
+    refine ⟨1, fun k e => by have := hb k e; omega, Reach.step rfl ?_⟩
+    norm; simp only [show (s.trap = 32767#15) = True from eq_true ht, if_true]
+    finish
+  · next ht =>
+    split
+    · split
+      · next p t x h1 h2 h3 hx =>
+        refine ⟨5, fun k e => hb k e, Reach.step rfl ?_⟩
+        norm; simp only [show (s.trap = 32767#15) = False from eq_false ht, if_false]
+        cycs 4
+        finish
+        · show Codeptr_val (enc (s.stack s.trap)) = p
+          rw [h1, Codeptr_val_enc]
+        · show (Int_val (enc (s.stack (s.trap + 3)))).setWidth 8 = x.setWidth 8
+          rw [h3, Int_val_enc, ← BitVec.setWidth_setWidth_of_le (x.signExtend 32) (show 8 ≤ 31 by omega), trunc_sext]
+        · show (enc (s.stack (s.trap + 1))).extractLsb' 1 15 = _
+          rw [h2, trap_dec]
+      · trivial
+    · trivial
+
+theorem raise_ok (s : Spec) (j : Rtl) : Does code size (some 35) s (atExec code s .raise j) (exec code s .raise) := by
+  refine Does.mono (k := 6 + 1) (.step rfl ?_) (by omega)
+  exact raise_from (b := some 6) { s with pc := s.pc + 1 } _ ⟨_, rfl⟩ (fun k e => by cases e; omega)
 
 theorem return_ok (s : Spec) (j : Rtl) : Does code size (some 35) s (atExec code s .return j) (exec code s .return) := by
   simp only [exec]

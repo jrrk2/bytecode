@@ -183,7 +183,16 @@ theorem full_need (s : Spec) (op : Op) (j : Rtl) (h : exec code s op = .heapFull
     unfold Spec.atom at h; split at h
     · cases h
     · exact (alloc_full (fun u => by intro h; cases h) h).2
+  have rs : ∀ t : Spec, Spec.raise t ≠ .heapFull := fun t h => by unfold Spec.raise at h; repeat' (first | cases h; done | split at h)
   cases op
+  case raise => exact absurd h (rs _)
+  case bin b =>
+    simp only [exec] at h
+    split at h
+    · split at h
+      · exact absurd h (rs _)
+      · split at h <;> cases h
+    · cases h
   case makeblock1 => have := mk _ _ _ h; exact ⟨(by decide : (2#32).toNat ≠ 0), (by decide : (2#32).toNat < 2 ^ 31), this.2⟩
   case makeblock2 => have := mk _ _ _ h; exact ⟨(by decide : (3#32).toNat ≠ 0), (by decide : (3#32).toNat < 2 ^ 31), this.2⟩
   case makeblock3 => have := mk _ _ _ h; exact ⟨(by decide : (4#32).toNat ≠ 0), (by decide : (4#32).toNat < 2 ^ 31), this.2⟩
@@ -275,8 +284,18 @@ theorem atom_keeps (t : Spec) (tag : BitVec 32) : Keeps t.limit (t.atom tag) := 
   · intro s' h; cases h
   · exact alloc_keeps fun u s' h => by cases h; rfl
 
+theorem raise_keeps (t : Spec) : Keeps t.limit (Spec.raise t) := by
+  unfold Spec.raise; intro s' h; repeat' (first | (cases h; first | rfl | done) | split at h)
 theorem exec_limit (s : Spec) (op : Op) : Keeps s.limit (exec code s op) := by
   cases op
+  case raise => exact raise_keeps _
+  case bin b =>
+    simp only [exec]
+    split
+    · split
+      · exact raise_keeps _
+      · split <;> (intro s' h; cases h) <;> rfl
+    · intro s' h; cases h
   case makeblock1 => exact block_keeps _ _ _
   case makeblock2 => exact block_keeps _ _ _
   case makeblock3 => exact block_keeps _ _ _
@@ -342,7 +361,7 @@ theorem live_pc {p : BitVec 24} {a : Nat} : Live { s with pc := p } f a ↔ Live
 
 /-- The operands of the instruction at pc, wherever pc has moved on to. -/
 theorem moved_pc {s' : Spec} {L : List Nat} {p : BitVec 24} (h : Moved { s with pc := p } s' f to_ L) : Moved s { s' with pc := s.pc } f to_ L :=
-  { pc := rfl, sp := h.sp, extra := h.extra, accu := h.accu, env := h.env, stack := h.stack, globals := h.globals, block := h.block
+  { pc := rfl, sp := h.sp, extra := h.extra, trap := h.trap, accu := h.accu, env := h.env, stack := h.stack, globals := h.globals, block := h.block
     const := h.const, live := fun a => (h.live a).trans live_pc, nodup := h.nodup, hp := h.hp, limit := h.limit }
 
 /-- What a collection leaves is the interrupted instruction at S_EXEC, in the new state. -/
@@ -398,7 +417,7 @@ theorem instruction_after_collection {y : Sys} (h : Ref code s y) (sp : Space s 
       obtain ⟨j', e⟩ := hj
       exact .intro rfl (by show E.rd_phase = _; rw [e]) rfl (by show E.accu = _; rw [e]; rfl) (by show E.env = _; rw [e]; rfl)
         (by show E.extra_args = _; rw [e]; rfl) (by show E.sp = _; rw [e]; rfl) (by show E.hp = _; rw [e]; rfl) (by show E.hp_limit = _; rw [e]; rfl)
-        (by show E.stack_mem = _; rw [e]; rfl) (by show E.globals_mem = _; rw [e]; rfl) (by show E.heap_mem = _; rw [e]; rfl)
+        (by show E.stack_mem = _; rw [e]; rfl) (by show E.globals_mem = _; rw [e]; rfl) (by show E.heap_mem = _; rw [e]; rfl) (by show E.trapsp = _; rw [e]; rfl)
     have sp1 : Space { s with pc := E.pc } f to_ r1.gc := by
       simp only [half, Prod.mk.injEq] at k1
       exact { heap_lo := k1.1.trans sp.heap_lo, semi := k1.2.1.trans sp.semi, from_lo := k1.2.2.trans sp.from_lo, order := sp.order, fits := sp.fits, limit := sp.limit }

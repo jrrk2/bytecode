@@ -22,7 +22,7 @@ theorem decode_op (o : Op2) : decode ((word (opcode o)).setWidth 8) = some (opOf
 theorem binop_step (o : Op2) (a b : Val) (ha : VR W a σ.accu) (hb : VR W b (σ.stack σ.sp)) (h : F.get c = some (word (opcode o))) :
     match binop o a b μ with
     | .val v μ' => μ' = μ ∧ ∃ z, VR W v (.int z) ∧ Step F (σ.at c) (.next ({ σ with accu := .int z, sp := σ.sp + 1 }.at (c + 1)))
-    | .divZero => ∃ z, Step F (σ.at c) (.zeroDivide z)
+    | .divZero => DivZero F (σ.at c)
     | .timeout => False
     | .noMatch => False
     | .wrong => True := by
@@ -36,7 +36,7 @@ theorem binop_step (o : Op2) (a b : Val) (ha : VR W a σ.accu) (hb : VR W b (σ.
     next x y =>
     have ha' := aint x rfl; have hb' := bint y rfl
     by_cases hz : (o = .div ∨ o = .mod) ∧ y = 0
-    · simp only [if_pos hz]; exact ⟨_, S.eq (by simp only [exec, opOf, ha', hb', if_pos hz]; rfl)⟩
+    · simp only [if_pos hz]; exact ⟨{ σ.at c with pc := (σ.at c).pc + 1, sp := (σ.at c).sp + 1, accu := (σ.at c).globals 5 }, rfl, S.eq (by simp only [exec, opOf, ha', hb', if_pos hz])⟩
     · simp only [if_neg hz]
       cases he : o.eval x y with
       | none => trivial

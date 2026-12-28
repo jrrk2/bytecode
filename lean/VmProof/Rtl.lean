@@ -17,9 +17,11 @@ inductive St
   | APPTERM1_WRITE | APPTERM2_READ_ARGS | APPTERM2_WRITE_ARGS | APPTERM3_READ_ARGS | APPTERM3_WRITE_ARGS
   | APPTERM_COPY | APPTERM1_SETPC | APPTERM2_SETPC | APPTERM3_SETPC
   | RETURN_READ_FRAME | RETURN_RESTORE | RESTART_HDR | RESTART_ARG | RESTART_ENV
-  | ALLOC_HDR | ALLOC_FIELD | ALLOC_DONE | ALLOC_PUSH | SWITCH_TAG | SWITCH_JUMP
+  | ALLOC_HDR | ALLOC_FIELD | ALLOC_DONE | ALLOC_PUSH | SWITCH_TAG | SWITCH_JUMP | CMP_TAG
   | GC_START | GC_ROOT | GC_ROOT_WB | GC_FWD | GC_COPY | GC_MARK | GC_SCAN | GC_SCAN_FIELD | GC_SCAN_WB | GC_DONE
   | GC_VERIFY | GC_CHECK                              -- self-checks: DEBUG_TRACE, on by default
+  | PUSHTRAP_WRITE_FRAME | POPTRAP | RAISE_ENTER | RAISE_READ | RAISE_FRAME
+  | UNCAUGHT                                           -- S_DONE with uncaught_exn: the machine halts
   | ZERO_DIVIDE | STACK_OVERFLOW | BOUND_ERROR | OUT_OF_MEMORY
   | OUTSIDE                                            -- a path that is not modelled
   deriving DecidableEq, Repr
@@ -67,6 +69,7 @@ structure Rtl where
   accu : W
   env : W
   extra_args : BitVec 8
+  trapsp : BitVec 15
   sp : BitVec 15
   hp : BitVec 18
   hp_limit : BitVec 19
@@ -100,6 +103,7 @@ structure Rtl where
   temp_return_env : W
   temp_extra_args : BitVec 8
   temp_index : W
+  cmp_negate : Bool
   op_cycle_count : BitVec 8
   restart_n : BitVec 8
   alloc_wosize : BitVec 32
@@ -142,7 +146,7 @@ def has_imm8 : Op → Bool
   | .acc none | .pushacc none | .pop | .assign | .envacc none | .pushenvacc none | .getfield none | .setfield none
   | .offsetclosure none | .pushoffsetclosure none | .getglobal | .pushgetglobal | .setglobal
   | .push_retaddr | .apply | .appterm1 | .appterm2 | .appterm3 | .return | .grab
-  | .makeblock1 | .makeblock2 | .makeblock3 | .atom | .pushatom | .switch => true
+  | .makeblock1 | .makeblock2 | .makeblock3 | .atom | .pushatom | .switch | .pushtrap => true
   | _ => false
 def has_imm16 : Op → Bool
   | .brcmp _ | .appterm | .closure | .closurerec | .getglobalfield | .pushgetglobalfield | .makeblock => true
@@ -240,7 +244,11 @@ def exec_body (r : Rtl) : Rtl :=
     else
       let immediate := r.accu.getLsbD 0 || r.st_rd_a.getLsbD 0
       let block_compare := match c with | .gt | .ge => false | _ => true     -- these two have no float case
-      if block_compare && !immediate then { d with state := .OUTSIDE }       -- S_CMP_TAG
+      if block_compare && !immediate then
+        match c with
+        | .eq => { d with cmp_negate := false, temp_heap_addr := Heap_index_of_ptr r.accu, state := .CMP_TAG }
+        | .neq => { d with cmp_negate := true, temp_heap_addr := Heap_index_of_ptr r.accu, state := .CMP_TAG }
+        | _ => { d with state := .OUTSIDE }                                  -- the order of two boxed floats
       else { d with accu := ite' (cmp c r.accu r.st_rd_a), sp := r.sp + 1 }
   | .neg => { d with accu := Val_int (-(Int_val r.accu)) }
   | .boolnot => { d with accu := ite' (r.accu == VAL_FALSE) }
@@ -346,6 +354,9 @@ def exec_body (r : Rtl) : Rtl :=
                                       state := .SWITCH_JUMP }
     else { d with temp_heap_addr := Heap_index_of_ptr r.accu, state := .SWITCH_TAG }
   | .check_signals => d
+  | .pushtrap => { d with op_cycle_count := 0, state := .PUSHTRAP_WRITE_FRAME }
+  | .poptrap => { d with state := .POPTRAP }
+  | .raise => { d with state := .RAISE_ENTER }
 
 /-- S_EXEC: an instruction that would not fit in the heap goes to the collector instead. -/
 def exec_arm (r : Rtl) : Rtl :=
@@ -652,6 +663,29 @@ def vm_edge (valid oob : Bool) (rdata : BitVec 32) (r : Rtl) : Rtl :=
       let i : BitVec 24 := (r.imm.setWidth 16).setWidth 24 + (hdr_tag r.hm_rd_a).setWidth 24
       { body with temp_index := i.setWidth 36, pc := r.pc + i, state := .SWITCH_JUMP }
   | .SWITCH_JUMP => if !valid then body else { body with pc := r.pc - r.temp_index.setWidth 24 + rdata.setWidth 24, state := .DONE }
+  | .PUSHTRAP_WRITE_FRAME =>
+    if c = 0 then put (r.sp - 4) (Make_codeptr (r.pc - 1 + r.imm.setWidth 24)) body
+    else if c = 1 then put (r.sp - 3) (r.trapsp.setWidth 35 ++ 1#1) body
+    else if c = 2 then put (r.sp - 2) r.env body
+    else if c = 3 then { body with stack_mem := write r.stack_mem (r.sp - 1) (Val_int (r.extra_args.setWidth 32)), sp := r.sp - 4, trapsp := r.sp - 4, state := .DONE }
+    else body
+  | .POPTRAP =>
+    if !r.rd_phase then read_stack (r.sp + 1)
+    else { body with trapsp := r.st_rd_a.extractLsb' 1 15, sp := r.sp + 4, state := .DONE }
+  | .RAISE_ENTER => if r.trapsp = 32767#15 then { body with state := .UNCAUGHT } else { body with sp := r.trapsp, state := .RAISE_READ }
+  | .RAISE_READ =>
+    if !r.rd_phase then { read_stack r.trapsp with st_rd_b := r.stack_mem (r.trapsp + 1) }
+    else { body with pc := Codeptr_val r.st_rd_a, trapsp := r.st_rd_b.extractLsb' 1 15, temp_stack_addr := r.trapsp, state := .RAISE_FRAME }
+  | .RAISE_FRAME =>
+    if !r.rd_phase then { read_stack (r.temp_stack_addr + 2) with st_rd_b := r.stack_mem (r.temp_stack_addr + 3) }
+    else { body with env := r.st_rd_a, extra_args := (Int_val r.st_rd_b).setWidth 8, sp := r.temp_stack_addr + 4, state := .DONE }
+  | .ZERO_DIVIDE =>
+    if !r.rd_phase then { r with gm_rd_a := r.globals_mem 5, rd_phase := true }
+    else { body with accu := r.gm_rd_a, state := .RAISE_ENTER }
+  | .CMP_TAG =>
+    if !r.rd_phase then read_heap r.temp_heap_addr
+    else if hdr_tag r.hm_rd_a = 253#8 then { body with state := .OUTSIDE }         -- boxed floats: the floating-point unit
+    else { body with accu := ite' (r.cmp_negate ^^ (r.accu == r.st_rd_a)), sp := r.sp + 1, state := .DONE }
   | .DONE => { body with state := .FETCH }
   | _ => gc_edge r
 

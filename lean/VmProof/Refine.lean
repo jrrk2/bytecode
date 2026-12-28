@@ -69,6 +69,9 @@ theorem exec_ok (s : Spec) (op : Op) (j : Rtl) :
   | pushatom => exact pushatom_ok s j
   | switch => exact switch_ok s j
   | check_signals => exact check_signals_ok s j
+  | pushtrap => exact pushtrap_ok s j
+  | poptrap => exact poptrap_ok s j
+  | raise => exact raise_ok s j
 
 /-- One instruction.  If the specification takes `s` to `s'`, the hardware goes from any representation of `s` to one
 of `s'`: every register and every word of the stack, the globals and the heap.  Instructions of fixed length take at
@@ -95,10 +98,10 @@ theorem instruction_correct {s s' : Spec} {y : Sys} (h : Ref code s y)
       exact k2.trans k1
   · cases hs
 
-/-- Division by zero: the hardware reaches S_ZERO_DIVIDE, which raises the exception, in the specified state. -/
-theorem zero_divide_correct {s s' : Spec} {y : Sys} (h : Ref code s y)
-    (hpc : s.pc.toNat < size) (hsp : 256 ≤ s.sp.toNat) (hs : Spec.step code s = .zeroDivide s') :
-    ∃ n, At .ZERO_DIVIDE s' (cycles code size n y).vm := by
+/-- An exception that no handler is there for: the hardware reaches the halt, with the exception in accu. -/
+theorem uncaught_correct {s s' : Spec} {y : Sys} (h : Ref code s y)
+    (hpc : s.pc.toNat < size) (hsp : 256 ≤ s.sp.toNat) (hs : Spec.step code s = .uncaught s') :
+    ∃ n, At .UNCAUGHT s' (cycles code size n y).vm := by
   simp only [Spec.step] at hs
   split at hs
   · rename_i op hop

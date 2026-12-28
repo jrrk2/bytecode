@@ -13,6 +13,7 @@ def rep (s : Spec) (j : Rtl) : Rtl :=
     accu := enc s.accu
     env := enc s.env
     extra_args := s.extra
+    trapsp := s.trap
     sp := s.sp
     hp := s.hp
     hp_limit := s.limit
@@ -26,9 +27,9 @@ def At (st : St) (s : Spec) (r : Rtl) : Prop := ∃ j, r = { rep s j with state 
 theorem At.intro {st : St} {s : Spec} {r : Rtl} (h1 : r.state = st) (h2 : r.rd_phase = false) (h3 : r.pc = s.pc)
     (h4 : r.accu = enc s.accu) (h5 : r.env = enc s.env) (h6 : r.extra_args = s.extra) (h7 : r.sp = s.sp) (h8 : r.hp = s.hp)
     (h9 : r.hp_limit = s.limit) (h10 : r.stack_mem = fun a => enc (s.stack a)) (h11 : r.globals_mem = fun a => enc (s.globals a))
-    (h12 : r.heap_mem = fun a => encCell (s.heap a)) : At st s r := by
+    (h12 : r.heap_mem = fun a => encCell (s.heap a)) (h13 : r.trapsp = s.trap) : At st s r := by
   refine ⟨r, ?_⟩
-  cases r; simp only [rep] at *; subst h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12; rfl
+  cases r; simp only [rep] at *; subst h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13; rfl
 
 /-- The machine, about to fetch, represents `s`. -/
 def Ref (code : Code) (s : Spec) (y : Sys) : Prop := At .FETCH s y.vm ∧ y.code_q = code y.code_q_pc

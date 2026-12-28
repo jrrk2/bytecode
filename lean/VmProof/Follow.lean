@@ -55,8 +55,8 @@ theorem copy_ok (so : Sound s f B) (hv : Halves f to_) {r0 r : Rtl} {a o : Nat} 
       x.gc.to_lo = BitVec.ofNat 19 to_ ∧ x.gc.return_to_scan = r0.gc.return_to_scan := by
     intro x hx
     simp only [frameG, kept, Prod.mk.injEq] at hx
-    exact ⟨hx.1.2.2.2.2.2.2.2.2.2.2.2.2.1.trans h.semi, hx.1.2.2.2.2.2.2.2.2.2.2.2.2.2.1.trans h.from_lo,
-      hx.1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.trans h.to_lo, hx.2.2.2.2.2.2.2.2.2.2⟩
+    exact ⟨hx.1.2.2.2.2.2.2.2.2.2.2.2.2.2.1.trans h.semi, hx.1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1.trans h.from_lo,
+      hx.1.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.trans h.to_lo, hx.2.2.2.2.2.2.2.2.2.2⟩
   have copyw : ∀ i, i ≤ bsize s a → lay r0.heap_mem (A (to_ + tot (bsize s) L)) (bsize s a + 1) (fun i => encCell (s.heap (A (a + i))))
       (A (to_ + tot (bsize s) L + i)) = encCell (s.heap (A (a + i))) := by
     intro i hi

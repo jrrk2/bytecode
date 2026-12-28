@@ -50,8 +50,8 @@ compile() {  # name file.ml
 if [ -n "$OCAMLC" ]; then
   cp "$REPO/tools/bc2image.ml" "$W/"; ( cd "$W"; $OCAMLC -o bc2image bc2image.ml )
   for f in programs/*.ml; do n=$(basename "$f" .ml); compile "$n" "$f"; done
-  run calls; run closures; run data; run empty; run fill OUT_OF_MEMORY
-  small calls 400 calls_s; small closures 300 closures_s; small data 700 data_s; small data 1500 data_m; small empty 900 empty_s
+  run calls; run closures; run data; run empty; run fill OUT_OF_MEMORY; run traps UNCAUGHT
+  small calls 400 calls_s; small closures 300 closures_s; small data 700 data_s; small data 1500 data_m; small empty 900 empty_s; small traps 900 traps_s 'UNCAUGHT [1-9][0-9]* collections'
   if [ "${FULL:-0}" = 1 ]; then                    # coq_fact, its printing taken out
     sed -E -e 's/^type chan$/type chan = int/' -e 's/^external open_out .*/let open_out (x : int) : chan = x/' \
       -e 's/^external output_char .*/let output_char (_ : chan) (_ : char) = ()/' -e 's/^external flush .*/let flush (_ : chan) = ()/' \
@@ -68,9 +68,10 @@ for s in $(seq 1 "$SEEDS"); do
   python3 gen.py "$s" 1500 > "$W/int$s/program.hex"; run "int$s"
   python3 genheap.py "$s" 1200 > "$W/heap$s/program.hex"; run "heap$s"
   small "heap$s" $((60 + s * 71)) "heap${s}_s" 'collections|OUT_OF_MEMORY'
+  mkdir -p "$W/trap$s"; python3 gentrap.py "$s" 1500 > "$W/trap$s/program.hex"; run "trap$s" "$([ $((s % 2)) = 1 ] && echo UNCAUGHT || echo OUTSIDE)"
 done
 for op in 113 114; do                     # division by zero: PUSHCONSTINT 0, PUSHCONSTINT 5, DIVINT or MODINT
-  mkdir -p "$W/zero$op"; printf '%08x\n' 108 0 108 5 $op 143 > "$W/zero$op/program.hex"; run "zero$op" ZERO_DIVIDE
+  mkdir -p "$W/zero$op"; printf '%08x\n' 108 0 108 5 $op 143 > "$W/zero$op/program.hex"; run "zero$op" UNCAUGHT
 done
 # each allocating instruction with exactly the room it needs, and with a word less
 edge() {  # name words-needed program...

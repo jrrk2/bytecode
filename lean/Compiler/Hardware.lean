@@ -90,7 +90,7 @@ theorem must_on_rtl {k : Nat} {s : Spec} (m : Must F P k s) : ∀ {y : Sys}, Hol
 /-- **From source to hardware.**  Take a phrase -- an expression, `let x = e`, or `let rec f = ... and ...` -- that comp.ml's code generator accepts
 (`compPhrase`), a code memory that holds what it emitted, and the hardware `y` about to run it, in state `σ`; the heap and the globals hold the
 source's store `μ` (`Ok`).  Then, after some number of clock cycles, and of garbage collections, the hardware holds a state in which the phrase
-has returned what it means; or is where Division_by_zero is raised; or is at the RAISE of Match_failure (`Failed`); or is still running after `n` cycles, for every `n`, if the
+has returned what it means; or is at the division that raises Division_by_zero (`DivZero`); or is at the RAISE of Match_failure (`Failed`); or is still running after `n` cycles, for every `n`, if the
 phrase never ends; unless it has run out of memory, of stack, or of room to count arguments (`Stopped`).
 
 Nothing is said of a phrase that means nothing (`wrong`): one that does not type-check, or that OCaml leaves open, like 1 lsl 40. -/
@@ -100,7 +100,7 @@ theorem phrase_on_rtl (Γ : Ctx) (p : Phrase) (ok : p.ok) (m : Nat) (s t : St) (
     (y : Sys) (hy : Holds2 F σ y) (n : Nat) :
     match p.eval Γ n μ with
     | .val v μ' => ∃ c, (∃ W' τ, Holds2 F τ (cycles F.code F.size c y) ∧ Returned F W σ pc en x v μ' W' τ) ∨ Stopped F (cycles F.code F.size c y)
-    | .divZero => ∃ c, (∃ z, Vm.At .ZERO_DIVIDE z (cycles F.code F.size c y).vm) ∨ Stopped F (cycles F.code F.size c y)
+    | .divZero => ∃ c, (∃ τ, Holds2 F τ (cycles F.code F.size c y) ∧ DivZero F τ) ∨ Stopped F (cycles F.code F.size c y)
     | .noMatch => ∃ c, (∃ τ, Holds2 F τ (cycles F.code F.size c y) ∧ Failed F τ) ∨ Stopped F (cycles F.code F.size c y)
     | .timeout => ∃ c, (n ≤ c ∧ ∃ τ, Holds2 F τ (cycles F.code F.size c y)) ∨ Stopped F (cycles F.code F.size c y)
     | .wrong => True := by
@@ -111,11 +111,8 @@ theorem phrase_on_rtl (Γ : Ctx) (p : Phrase) (ok : p.ok) (m : Nat) (s t : St) (
     obtain ⟨c, h⟩ := must_on_rtl (M (fun _ τ => ∃ W', Returned F W σ pc en x v μ' W' τ) fun j y _ hq => .done hq) hy
     exact ⟨c, h.imp_left fun ⟨j, τ, ⟨W', r⟩, _, hh⟩ => ⟨W', τ, hh, r⟩⟩
   | divZero =>
-    obtain ⟨c, h⟩ := must_on_rtl (M (fun _ τ => ∃ z, Step F τ (.zeroDivide z) ∧ Room τ) fun j y z _ h1 h2 => .done ⟨z, h1, h2⟩) hy
-    rcases h with ⟨j, τ, ⟨z, st, r⟩, _, hh⟩ | h
-    · obtain ⟨c', hc'⟩ := zero_divide_correct hh.ref st.1 r st.2
-      exact ⟨c + c', .inl ⟨z, by rw [cycles_add]; exact hc'⟩⟩
-    · exact ⟨c, .inr h⟩
+    obtain ⟨c, h⟩ := must_on_rtl (M (fun _ τ => DivZero F τ ∧ Room τ) fun j y _ h1 h2 => .done ⟨h1, h2⟩) hy
+    exact ⟨c, h.imp_left fun ⟨j, τ, f, _, hh⟩ => ⟨τ, hh, f.1⟩⟩
   | noMatch =>
     obtain ⟨c, h⟩ := must_on_rtl (M (fun _ τ => Failed F τ) fun j y _ h => .done h) hy
     exact ⟨c, h.imp_left fun ⟨j, τ, f, _, hh⟩ => ⟨τ, hh, f⟩⟩
@@ -123,6 +120,13 @@ theorem phrase_on_rtl (Γ : Ctx) (p : Phrase) (ok : p.ok) (m : Nat) (s t : St) (
     obtain ⟨c, h⟩ := must_on_rtl (M (fun j _ => n ≤ j) fun j y h => .done (by omega)) hy
     exact ⟨c, h.imp_left fun ⟨j, τ, h1, h2, hh⟩ => ⟨by omega, τ, hh⟩⟩
   | wrong => trivial
+
+/-- What comes next where Match_failure is to be raised: the exception in the accumulator goes to the innermost handler, as `Spec.raise` says
+(and the RTL does it: `Vm.instruction_correct`, or `Vm.uncaught_correct` if there is no handler). -/
+theorem failed_raises {y : Spec} (h : Failed F y) : Step F y (Spec.raise { y with pc := y.pc + 1 }) := by
+  obtain ⟨c, b, pc, g, _⟩ := h
+  have := step_loc (σ := y) g (op := .raise) rfl
+  rw [at_self pc] at this; exact this
 
 /-! ### One phrase after another -/
 
