@@ -1,0 +1,11 @@
+--- a/ocaml4142_vm_rtl.sv
++++ b/ocaml4142_vm_rtl.sv
+@@ -1618,7 +1618,7 @@
+               stack_read_a(sp);  // tos
+               hold_for_read();
+             end else begin
+-              accu <= Val_int(Int_val(accu) >>> Int_val(st_rd_a));
++              accu <= {{(VALUEW-32){1'b0}}, (accu[31:0] >> Int_val(st_rd_a)) | 32'd1};  // unsigned: Int_val would shift the sign in
+               sp   <= sp + 1;
+             end
+ 

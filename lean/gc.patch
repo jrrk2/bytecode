@@ -1,0 +1,35 @@
+--- a/ocaml4142_vm_rtl.sv
++++ b/ocaml4142_vm_rtl.sv
+@@ -374,7 +374,8 @@
+   // the collector's self-check (DEBUG_TRACE): after a collection, anything still pointing into the old space
+   logic [2:0]  chk_ph;
+   logic [HEAP_AW:0] chk_idx;
+-  logic [15:0] chk_f, chk_size;
++  logic [16:0] chk_f;            // one bit more than a size: it counts the header too, up to 65536
++  logic [15:0] chk_size;
+   logic [STACK_AW:0] chk_i;
+   logic [4:0]  chk_seen;
+   logic        ver_seen;        // a copied word differed from its original (letter X, once per collection)
+@@ -2744,6 +2745,10 @@
+           heap_read_a(gc_val[HEAP_AW+1:2]);      // header
+           heap_read_b(gc_val[HEAP_AW+1:2] + 1);  // field 0: the forward pointer, if copied
+           hold_for_read();
++        end else if (hm_rd_a[VALUEW-1]) begin
++          // an empty block copied before: its header is its new address (see S_GC_MARK)
++          gc_new <= {1'b0, hm_rd_a[VALUEW-2:0]};
++          state  <= gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
+         end else if (hm_rd_a[7:0] == INFIX_TAG) begin
+           // inside a CLOSUREREC block: forward the block, keep the offset
+           gc_val <= gc_val - {hm_rd_a[31:16], 2'b00};
+@@ -2790,8 +2795,9 @@
+         S_GC_MARK:
+         if (!gc_mark_second) begin
+           if (gc_size == 0) begin
+-            // nowhere for a forward pointer, and a header marked forwarded would send a second reference to the next header
+-            // word as if it were one: an empty block is copied every time it is reached, and left unmarked
++            // no field 0 for a forward pointer: it replaces the header, with the top bit, which no header has, set.  (Copied
++            // again for every reference, empty blocks could outgrow to-space, and one block became several.)
++            heap_write(gc_obj, {1'b1, {(VALUEW-3-HEAP_AW){1'b0}}, gc_new_idx[HEAP_AW-1:0], 2'b00});
+             gc_free <= gc_free + 1;
+             state <= gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
+           end else begin

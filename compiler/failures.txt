@@ -1,0 +1,22 @@
+# Phrases io/comp.ml got wrong before comp.patch and comp2.patch; the right answer is on the right.
+let f x x = x ;; f 1 2                                  => 2          (was 1)
+let sqrt n = n + 1 ;; sqrt 41                           => 42         (called the float primitive)
+type t1 = A of int | B
+let h x = match x with A n -> n | B -> 7
+type t2 = A | C
+h B                                                     => 7          (was 6)
+let x = 1 ;; let k () = x ;; let x = 2 ;; k ()          => 1          (was 2)
+20000000 - 1                                            => 19999999   (was 3222783)
+let n = 1073741823 ;; for i = n - 1 to n do ... done    => 2 turns    (never ended)
+let r = ref [] ;; r := [5]
+let s = match !r with x :: _ -> x | [] -> "z"           => type error (printed memory)
+"\b"                                                    => backspace  (the letter b, when compiled by itself)
+self-compiled only: output_char past the end of the RAM disk => "No space left on device" (wrote past it)
+fixed by comp2.patch:
+let c = ref 0 ;; let count i = (for i = 1 to i do c := !c + 1 done); !c ;; count 10  => 10  (was 1)
+fixed by comp3.patch:
+type t = A | B of int | C of int
+match B 5 with x when false -> 1 | A -> 2 | B n -> n | C n -> n     => 5   (was 2)
+NOT fixed:
+type t = A of int ;; let v = A 3 ;; type t = X of string ;; match v with X s -> s    => should be a type error
+[1] = [1]                                               => should be true; it compares addresses

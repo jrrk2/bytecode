@@ -1,3 +1,8 @@
+`ifdef VM_UPSET
+  `define MEM_UPSET ^ upset_m
+`else
+  `define MEM_UPSET
+`endif
 module ocaml4142_vm_rtl #(
     parameter int PCW        = 24,
     // 36, not 32: a block RAM word is 36 bits in x36 mode, the four extra
@@ -24,7 +29,10 @@ module ocaml4142_vm_rtl #(
     // EXTERNAL_IMAGE: the program's heap and globals are written through the
     // load port while in reset (a boot sequencer), and image_heap_words says
     // where its heap image ends, in place of HEAP_INIT/HEAP_INIT_WORDS.
-    parameter bit EXTERNAL_IMAGE = 1'b0
+    parameter bit EXTERNAL_IMAGE = 1'b0,
+    // PROTECT: the registers a program lives in for longer than an instruction (see "Protected registers") are kept
+    // with check bits: one upset bit in any of them is put right on the next clock, two stop the machine.
+    parameter bit PROTECT = 1'b0
 ) (
     input logic clk,
     input logic reset,
@@ -88,7 +96,19 @@ module ocaml4142_vm_rtl #(
     input  logic                load_globals,
     input  logic [HEAP_AW-1:0]  load_addr,
     input  logic [VALUEW-1:0]   load_data,
-    input  logic [HEAP_AW-1:0]  image_heap_words
+    input  logic [HEAP_AW-1:0]  image_heap_words,
+
+    // PROTECT: a protected register had one bit wrong, and it is being corrected (high for that cycle); or more than one,
+    // or a word read from a memory failed its parity: the machine has stopped without using it, until reset.
+    output logic                ecc_fixed,
+    output logic                ecc_stopped
+`ifdef VM_UPSET
+    // Simulation only: the bits set in upset_q and upset_c are stored wrong in protected register number upset_reg.
+    , input logic [4:0] upset_reg
+    , input logic [35:0] upset_q
+    , input logic [6:0] upset_c
+    , input logic [35:0] upset_m  // and these in a word written to memory
+`endif
 );
 
 
@@ -374,7 +394,8 @@ module ocaml4142_vm_rtl #(
   // the collector's self-check (DEBUG_TRACE): after a collection, anything still pointing into the old space
   logic [2:0]  chk_ph;
   logic [HEAP_AW:0] chk_idx;
-  logic [15:0] chk_f, chk_size;
+  logic [16:0] chk_f;            // one bit more than a size: it counts the header too, up to 65536
+  logic [15:0] chk_size;
   logic [STACK_AW:0] chk_i;
   logic [4:0]  chk_seen;
   logic        ver_seen;        // a copied word differed from its original (letter X, once per collection)
@@ -506,6 +527,120 @@ module ocaml4142_vm_rtl #(
 `include "state_rtl_complete.h" 
 
   state_t state;
+
+  // ---- Protected registers ----
+  // The state machine reads register X and assigns X_d, its next value, with a blocking assignment (the last one in the
+  // cycle counts, as with <=).  X_d starts each cycle as X, and at the end of the clocked block goes into X_q, with its
+  // check bits in X_c.  X itself is X_q with an upset bit put right.  So every protected register is rewritten, corrected,
+  // on every clock, and a second upset has one cycle to strike in the same register.
+  //
+  // The code is Hsiao's: a check bit is the parity of the data bits in its row; every data bit has its own column, of odd
+  // weight, so the syndrome of one upset is its column (or one check bit), and that of two has even weight and is never 0.
+  localparam logic [6:0][35:0] ECC_ROW = {
+    36'h7fff00000,
+    36'h7c00ffc00,
+    36'hc3c0f03f0,
+    36'ha2388e38e,
+    36'h912649a6d,
+    36'h88952555b,
+    36'h844b12cb7};
+  localparam logic [35:0][6:0] ECC_COL = {
+    7'h1f, 7'h70, 7'h68, 7'h64, 7'h62, 7'h61, 7'h58, 7'h54, 7'h52,
+    7'h51, 7'h4c, 7'h4a, 7'h49, 7'h46, 7'h45, 7'h43, 7'h38, 7'h34,
+    7'h32, 7'h31, 7'h2c, 7'h2a, 7'h29, 7'h26, 7'h25, 7'h23, 7'h1c,
+    7'h1a, 7'h19, 7'h16, 7'h15, 7'h13, 7'h0e, 7'h0d, 7'h0b, 7'h07};
+  function automatic logic [6:0] ecc_bits(input logic [35:0] d);
+    for (int k = 0; k < 7; k++) ecc_bits[k] = ^(d & ECC_ROW[k]);
+  endfunction
+  // {beyond repair, repaired, the data}, for a register of w bits
+  function automatic logic [37:0] ecc_read(input logic [35:0] d, input logic [6:0] c, input int w);
+    logic [6:0] syn;
+    logic hit;
+    syn = ecc_bits(d) ^ c;
+    hit = 1'b0;
+    for (int k = 0; k < 7; k++) if (syn == (7'd1 << k)) hit = 1'b1;
+    for (int i = 0; i < 36; i++) begin
+      ecc_read[i] = d[i];
+      if (i < w && syn == ECC_COL[i]) begin
+        ecc_read[i] = !d[i];
+        hit = 1'b1;
+      end
+    end
+    ecc_read[36] = hit;
+    ecc_read[37] = syn != 0 && !hit;
+  endfunction
+  logic [PCW-1:0] pc_d, pc_q;
+  logic [VALUEW-1:0] accu_d, accu_q;
+  logic [VALUEW-1:0] env_d, env_q;
+  logic [7:0] extra_args_d, extra_args_q;
+  logic [STACK_AW-1:0] sp_d, sp_q;
+  logic [STACK_AW-1:0] trapsp_d, trapsp_q;
+  logic [HEAP_AW-1:0] hp_d, hp_q;
+  logic [6:0] state_d, state_q;
+  logic [VALUEW-1:0] oo_id_d, oo_id_q;
+  logic [HEAP_AW:0] heap_lo_d, heap_lo_q;
+  logic [HEAP_AW:0] gc_semi_d, gc_semi_q;
+  logic [HEAP_AW:0] from_lo_d, from_lo_q;
+  logic [HEAP_AW:0] to_lo_d, to_lo_q;
+  logic [HEAP_AW:0] hp_limit_d, hp_limit_q;
+  logic [HEAP_AW:0] gc_free_d, gc_free_q;
+  logic [HEAP_AW:0] gc_scan_d, gc_scan_q;
+  logic [15:0] gc_scan_size_d, gc_scan_size_q;
+  logic [STACK_AW:0] gc_i_d, gc_i_q;
+  logic [15:0] gc_j_d, gc_j_q;
+  logic [2:0] gc_phase_d, gc_phase_q;
+  logic [6:0] pc_c, accu_c, env_c, extra_args_c, sp_c, trapsp_c, hp_c, state_c, oo_id_c, heap_lo_c, gc_semi_c, from_lo_c, to_lo_c, hp_limit_c, gc_free_c, gc_scan_c, gc_scan_size_c, gc_i_c, gc_j_c, gc_phase_c;
+  wire [37:0] pc_r = PROTECT ? ecc_read(36'(pc_q), pc_c, PCW) : 38'(pc_q);
+  wire [37:0] accu_r = PROTECT ? ecc_read(36'(accu_q), accu_c, VALUEW) : 38'(accu_q);
+  wire [37:0] env_r = PROTECT ? ecc_read(36'(env_q), env_c, VALUEW) : 38'(env_q);
+  wire [37:0] extra_args_r = PROTECT ? ecc_read(36'(extra_args_q), extra_args_c, 8) : 38'(extra_args_q);
+  wire [37:0] sp_r = PROTECT ? ecc_read(36'(sp_q), sp_c, STACK_AW) : 38'(sp_q);
+  wire [37:0] trapsp_r = PROTECT ? ecc_read(36'(trapsp_q), trapsp_c, STACK_AW) : 38'(trapsp_q);
+  wire [37:0] hp_r = PROTECT ? ecc_read(36'(hp_q), hp_c, HEAP_AW) : 38'(hp_q);
+  wire [37:0] state_r = PROTECT ? ecc_read(36'(state_q), state_c, 7) : 38'(state_q);
+  wire [37:0] oo_id_r = PROTECT ? ecc_read(36'(oo_id_q), oo_id_c, VALUEW) : 38'(oo_id_q);
+  wire [37:0] heap_lo_r = PROTECT ? ecc_read(36'(heap_lo_q), heap_lo_c, HEAP_AW+1) : 38'(heap_lo_q);
+  wire [37:0] gc_semi_r = PROTECT ? ecc_read(36'(gc_semi_q), gc_semi_c, HEAP_AW+1) : 38'(gc_semi_q);
+  wire [37:0] from_lo_r = PROTECT ? ecc_read(36'(from_lo_q), from_lo_c, HEAP_AW+1) : 38'(from_lo_q);
+  wire [37:0] to_lo_r = PROTECT ? ecc_read(36'(to_lo_q), to_lo_c, HEAP_AW+1) : 38'(to_lo_q);
+  wire [37:0] hp_limit_r = PROTECT ? ecc_read(36'(hp_limit_q), hp_limit_c, HEAP_AW+1) : 38'(hp_limit_q);
+  wire [37:0] gc_free_r = PROTECT ? ecc_read(36'(gc_free_q), gc_free_c, HEAP_AW+1) : 38'(gc_free_q);
+  wire [37:0] gc_scan_r = PROTECT ? ecc_read(36'(gc_scan_q), gc_scan_c, HEAP_AW+1) : 38'(gc_scan_q);
+  wire [37:0] gc_scan_size_r = PROTECT ? ecc_read(36'(gc_scan_size_q), gc_scan_size_c, 16) : 38'(gc_scan_size_q);
+  wire [37:0] gc_i_r = PROTECT ? ecc_read(36'(gc_i_q), gc_i_c, STACK_AW+1) : 38'(gc_i_q);
+  wire [37:0] gc_j_r = PROTECT ? ecc_read(36'(gc_j_q), gc_j_c, 16) : 38'(gc_j_q);
+  wire [37:0] gc_phase_r = PROTECT ? ecc_read(36'(gc_phase_q), gc_phase_c, 3) : 38'(gc_phase_q);
+  assign pc = pc_r[PCW-1:0];
+  assign accu = accu_r[VALUEW-1:0];
+  assign env = env_r[VALUEW-1:0];
+  assign extra_args = extra_args_r[8-1:0];
+  assign sp = sp_r[STACK_AW-1:0];
+  assign trapsp = trapsp_r[STACK_AW-1:0];
+  assign hp = hp_r[HEAP_AW-1:0];
+  assign state = state_t'(state_r[6:0]);
+  assign oo_id = oo_id_r[VALUEW-1:0];
+  assign heap_lo = heap_lo_r[HEAP_AW+1-1:0];
+  assign gc_semi = gc_semi_r[HEAP_AW+1-1:0];
+  assign from_lo = from_lo_r[HEAP_AW+1-1:0];
+  assign to_lo = to_lo_r[HEAP_AW+1-1:0];
+  assign hp_limit = hp_limit_r[HEAP_AW+1-1:0];
+  assign gc_free = gc_free_r[HEAP_AW+1-1:0];
+  assign gc_scan = gc_scan_r[HEAP_AW+1-1:0];
+  assign gc_scan_size = gc_scan_size_r[16-1:0];
+  assign gc_i = gc_i_r[STACK_AW+1-1:0];
+  assign gc_j = gc_j_r[16-1:0];
+  assign gc_phase = gc_phase_r[3-1:0];
+  logic ecc_dead;
+  assign ecc_fixed = pc_r[36] || accu_r[36] || env_r[36] || extra_args_r[36] || sp_r[36] || trapsp_r[36]
+                  || hp_r[36] || state_r[36] || oo_id_r[36] || heap_lo_r[36] || gc_semi_r[36] || from_lo_r[36]
+                  || to_lo_r[36] || hp_limit_r[36] || gc_free_r[36] || gc_scan_r[36] || gc_scan_size_r[36] || gc_i_r[36]
+                  || gc_j_r[36] || gc_phase_r[36];
+  wire ecc_bad = pc_r[37] || accu_r[37] || env_r[37] || extra_args_r[37] || sp_r[37] || trapsp_r[37]
+              || hp_r[37] || state_r[37] || oo_id_r[37] || heap_lo_r[37] || gc_semi_r[37] || from_lo_r[37]
+              || to_lo_r[37] || hp_limit_r[37] || gc_free_r[37] || gc_scan_r[37] || gc_scan_size_r[37] || gc_i_r[37]
+              || gc_j_r[37] || gc_phase_r[37];
+  wire mem_bad;  // a word read from a memory fails its parity: see "The spare bits of a memory word"
+  assign ecc_stopped = ecc_bad || mem_bad || ecc_dead;
   assign state_out = state;
   wire in_gc = state == S_GC_START || state == S_GC_ROOT || state == S_GC_ROOT_WB || state == S_GC_FWD || state == S_GC_COPY
             || state == S_GC_MARK || state == S_GC_SCAN || state == S_GC_SCAN_FIELD || state == S_GC_SCAN_WB;
@@ -582,7 +717,7 @@ module ocaml4142_vm_rtl #(
       fp_from_int <= from_int;
       fp_boxes    <= boxes;
       fp_negate   <= negate;
-      state       <= from_int ? S_FP_SEND_A : S_FP_READ_A;
+      state_d       = from_int ? S_FP_SEND_A : S_FP_READ_A;
     end
   endtask
 
@@ -645,6 +780,10 @@ module ocaml4142_vm_rtl #(
 `ifndef SYNTHESIS
     if ($value$plusargs("heap=%s", heap_file)) $readmemh(heap_file, heap_mem);
     if ($value$plusargs("globals=%s", globals_file)) $readmemh(globals_file, globals_mem);
+    if (PROTECT) begin  // an image has no check bits
+      for (int i = 0; i < (1 << HEAP_AW); i++) heap_mem[i] = mem_pack(heap_mem[i]);
+      for (int i = 0; i < (1 << GLOBALS_AW); i++) globals_mem[i] = mem_pack(globals_mem[i]);
+    end
     if ($value$plusargs("heap_words=%d", heap_words)) hp_after_image = heap_words;
     if ($value$plusargs("semispace=%d", heap_words)) gc_semispace_override = heap_words;
 `endif
@@ -678,6 +817,37 @@ module ocaml4142_vm_rtl #(
   logic [GLOBALS_AW-1:0] gm_addr_a, gm_addr_b;
   logic [    VALUEW-1:0] gm_wd_a, gm_rd_a, gm_rd_b;
   logic                  rd_phase;
+
+  // ---- The spare bits of a memory word ----
+  // A word is 36 bits because a block RAM's is; a value takes bits 31:0, and the collector bit 35 of a header.  With PROTECT
+  // bits 34:32 of every word in the three memories are parities of every third bit of the rest.  They are made as a word is
+  // written and checked on each word read; they are not seen by anything else, and read as 0.  One wrong bit is always caught,
+  // and so are two or three next to each other; there is no room to correct one.  A word of zeros is right as it is,
+  // so memory that was never written passes.
+  function automatic logic [2:0] mem_parity(input logic [35:0] w);
+    mem_parity = '0;
+    for (int i = 0; i < 32; i++) mem_parity[i%3] = mem_parity[i%3] ^ w[i];
+    mem_parity[2] = mem_parity[2] ^ w[35];
+  endfunction
+  function automatic logic [35:0] mem_pack(input logic [35:0] w);
+    mem_pack = PROTECT ? {w[35], mem_parity(w), w[31:0]} : w;
+  endfunction
+  function automatic logic [35:0] mem_unpack(input logic [35:0] w);
+    mem_unpack = PROTECT ? {w[35], 3'b0, w[31:0]} : w;
+  endfunction
+  logic [VALUEW-1:0] st_ra_q, st_rb_q, hm_ra_q, hm_rb_q, gm_ra_q, gm_rb_q;  // as they come from the memories
+  assign st_rd_a = mem_unpack(st_ra_q);
+  assign st_rd_b = mem_unpack(st_rb_q);
+  assign hm_rd_a = mem_unpack(hm_ra_q);
+  assign hm_rd_b = mem_unpack(hm_rb_q);
+  assign gm_rd_a = mem_unpack(gm_ra_q);
+  assign gm_rd_b = mem_unpack(gm_rb_q);
+  assign mem_bad = PROTECT && (mem_parity(st_ra_q) != st_ra_q[34:32] || mem_parity(st_rb_q) != st_rb_q[34:32]
+                          || mem_parity(hm_ra_q) != hm_ra_q[34:32] || mem_parity(hm_rb_q) != hm_rb_q[34:32]
+                          || mem_parity(gm_ra_q) != gm_ra_q[34:32]);  // nothing reads the globals through port B
+`ifndef SYNTHESIS
+  initial if (PROTECT && VALUEW != 36) $error("PROTECT needs the spare bits of a 36-bit word");
+`endif
 
   // tos: a register loaded from stack port A whenever it reads stack[sp],
   // a cycle after the read, instead of a third, always-on read port.
@@ -751,7 +921,7 @@ module ocaml4142_vm_rtl #(
   // S_EXEC's default move to S_DONE) and run the body next cycle.
   task automatic hold_for_read;
     rd_phase <= 1'b1;
-    state    <= state;
+    state_d    = state;
   endtask
 
 
@@ -783,7 +953,7 @@ module ocaml4142_vm_rtl #(
         $display("  [HEAP_READ] addr=%d value=0x%08x is_header=%b",
                  Heap_index_of_ptr(ptr_value) + offset_used, hm_rd_a, (offset_used == 0));
 `endif
-        accu <= hm_rd_a;
+        accu_d = hm_rd_a;
       end
     end
   endtask
@@ -792,7 +962,7 @@ module ocaml4142_vm_rtl #(
       `ifndef SYNTHESIS
       $display("caml_ml_open_descriptor_in");
       `endif
-      accu <= 32'hC0010000;
+      accu_d = 32'hC0010000;
     end
   endtask
 
@@ -801,7 +971,7 @@ module ocaml4142_vm_rtl #(
       `ifndef SYNTHESIS
       $display("caml_ml_open_descriptor_out");
       `endif
-      accu <= 32'hF00D0000;
+      accu_d = 32'hF00D0000;
     end
   endtask
 
@@ -812,7 +982,7 @@ module ocaml4142_vm_rtl #(
       `endif
       putc_valid <= 1'b1;
       putc_char  <= st_rd_a[8:1];  // Int_val, low byte
-      accu <= Val_int(0);
+      accu_d = Val_int(0);
     end
   endtask
 
@@ -821,7 +991,7 @@ module ocaml4142_vm_rtl #(
       `ifndef SYNTHESIS
       $display("caml_ml_flush");
       `endif
-      accu <= Val_int(0);
+      accu_d = Val_int(0);
     end
   endtask
 
@@ -836,7 +1006,7 @@ module ocaml4142_vm_rtl #(
       temp_base_ptr <= accu;
       temp_index    <= Int_val(st_rd_a);
       bound_next    <= S_STRGET_READ;
-      state         <= S_STRBOUND_HDR;
+      state_d         = S_STRBOUND_HDR;
     end
   endtask
 
@@ -951,6 +1121,27 @@ module ocaml4142_vm_rtl #(
     gm_addr_b = '0;
     gm_wd_a = '0;
     putc_valid <= 1'b0;
+    // Protected registers keep their values, corrected, unless assigned below.
+    pc_d = pc;
+    accu_d = accu;
+    env_d = env;
+    extra_args_d = extra_args;
+    sp_d = sp;
+    trapsp_d = trapsp;
+    hp_d = hp;
+    state_d = state;
+    oo_id_d = oo_id;
+    heap_lo_d = heap_lo;
+    gc_semi_d = gc_semi;
+    from_lo_d = from_lo;
+    to_lo_d = to_lo;
+    hp_limit_d = hp_limit;
+    gc_free_d = gc_free;
+    gc_scan_d = gc_scan;
+    gc_scan_size_d = gc_scan_size;
+    gc_i_d = gc_i;
+    gc_j_d = gc_j;
+    gc_phase_d = gc_phase;
 
     // Loading an image through port A while reset holds the VM still.
     if (reset && load_we) begin
@@ -984,9 +1175,9 @@ module ocaml4142_vm_rtl #(
       rd_phase     <= 1'b0;
       tos_q        <= '0;
       st_a_was_tos <= 1'b0;
-      state        <= S_BOUNDEXN_MSG_HDR;
+      state_d        = S_BOUNDEXN_MSG_HDR;
       bound_next   <= S_DONE;
-      pc                    <= '0;
+      pc_d                    = '0;
       opcode                <= STOP;
       imm                   <= '0;
       imm_b                 <= '0;
@@ -995,9 +1186,9 @@ module ocaml4142_vm_rtl #(
       offset                <= '0;
       alloc_wosize          <= '0;
       alloc_tag             <= '0;
-      accu                  <= VAL_UNIT;
-      env                   <= '0;
-      extra_args            <= 8'd0;
+      accu_d                  = VAL_UNIT;
+      env_d                   = '0;
+      extra_args_d            = 8'd0;
       temp_arg1             <= '0;
       temp_arg2             <= '0;
       temp_arg3             <= '0;
@@ -1016,20 +1207,20 @@ module ocaml4142_vm_rtl #(
       temp_globals_addr     <= '0;
 
 
-      sp                    <= (1 << STACK_AW) - 1;
-      trapsp                <= (1 << STACK_AW) - 1;
-      oo_id                 <= 0;
+      sp_d                    = (1 << STACK_AW) - 1;
+      trapsp_d                = (1 << STACK_AW) - 1;
+      oo_id_d                 = 0;
       uncaught_exn          <= 1'b0;
 
 
       // the dynamic heap starts above the image, and never at index 0
-      heap_lo  <= heap_base;
-      gc_semi  <= semi_space;
-      from_lo  <= heap_base;
-      hp       <= heap_base;
-      hp_limit <= heap_base + semi_space;
+      heap_lo_d  = heap_base;
+      gc_semi_d  = semi_space;
+      from_lo_d  = heap_base;
+      hp_d       = heap_base;
+      hp_limit_d = heap_base + semi_space;
       gc_count <= 0;
-    end else if (!halted) begin
+    end else if (!halted && !ecc_stopped) begin
       // A two-cycle state's request cycle sets this again (hold_for_read).
       rd_phase <= 1'b0;
       unique case (state)
@@ -1039,8 +1230,8 @@ module ocaml4142_vm_rtl #(
 
         S_FETCH:
         if (!code_valid) ;  // wait for the fetch unit
-        else if (code_oob) state <= S_BOUND_ERROR;
-        else if (sp < STACK_MARGIN[STACK_AW-1:0]) state <= S_STACK_OVERFLOW;
+        else if (code_oob) state_d = S_BOUND_ERROR;
+        else if (sp < STACK_MARGIN[STACK_AW-1:0]) state_d = S_STACK_OVERFLOW;
         else begin
           opcode <= opcode_t'(code_rdata[7:0]);
           imm <= '0;
@@ -1063,8 +1254,8 @@ module ocaml4142_vm_rtl #(
           $display("  heap[hp-3]=0x%08x", heap_mem[hp-3]);
           $display("  heap[hp-4]=0x%08x", heap_mem[hp-4]);
           `endif
-          pc    <= pc + 1;
-          state <= S_DECIDE_IMM;
+          pc_d    = pc + 1;
+          state_d = S_DECIDE_IMM;
         end
 
 
@@ -1072,33 +1263,33 @@ module ocaml4142_vm_rtl #(
 
         S_DECIDE_IMM: begin
           if (opcode_has_imm8(opcode)) begin
-            state <= S_FETCH_IMM;
+            state_d = S_FETCH_IMM;
           end else if (opcode_has_imm16(opcode) || opcode == CLOSUREREC) begin
-            state <= S_FETCH_IMM;
+            state_d = S_FETCH_IMM;
             if (opcode == CLOSURE) begin
               nvars <= code_rdata;
-              pc <= pc + 1;
+              pc_d = pc + 1;
             end else if (opcode == CLOSUREREC) begin
 
               imm <= code_rdata;
-              pc  <= pc + 1;
+              pc_d  = pc + 1;
             end else if (opcode == MAKEBLOCK) begin
 
               alloc_wosize <= code_rdata;
-              pc <= pc + 1;
+              pc_d = pc + 1;
             end else if (opcode == BEQ || opcode == BNEQ || 
                            opcode == BLTINT || opcode == BLEINT ||
                            opcode == BGTINT || opcode == BGEINT ||
                            opcode == BULTINT || opcode == BUGEINT) begin
 
               imm <= code_rdata;
-              pc  <= pc + 1;
+              pc_d  = pc + 1;
             end else begin  // APPTERM, (PUSH)GETGLOBALFIELD, C_CALLN, GETPUBMET
               imm <= code_rdata;
-              pc  <= pc + 1;
+              pc_d  = pc + 1;
             end
           end else begin
-            state <= S_EXEC;
+            state_d = S_EXEC;
           end
         end
 
@@ -1111,34 +1302,34 @@ module ocaml4142_vm_rtl #(
           if (opcode == CLOSUREREC) begin
 
             nvars <= code_rdata;
-            pc <= pc + 1;
-            state <= S_EXEC;
+            pc_d = pc + 1;
+            state_d = S_EXEC;
           end else if (opcode == CLOSURE) begin
 
             offset <= code_rdata;
-            pc <= pc + 1;
-            state <= S_EXEC;
+            pc_d = pc + 1;
+            state_d = S_EXEC;
           end else if (opcode == MAKEBLOCK) begin
 
             alloc_tag <= code_rdata;
-            pc <= pc + 1;
-            state <= S_EXEC;
+            pc_d = pc + 1;
+            state_d = S_EXEC;
           end else if (opcode == BEQ || opcode == BNEQ || opcode == BRANCHIF ||
                        opcode == BLTINT || opcode == BLEINT || opcode == BRANCHIFNOT ||
                        opcode == BGTINT || opcode == BGEINT || opcode == BRANCH ||
                        opcode == BULTINT || opcode == BUGEINT) begin
 
             offset <= code_rdata;
-            pc <= pc + 1;
-            state <= S_EXEC;
+            pc_d = pc + 1;
+            state_d = S_EXEC;
           end else if (opcode_has_imm16(opcode)) begin  // the second operand
             imm2  <= code_rdata;
-            pc    <= pc + 1;
-            state <= S_EXEC;
+            pc_d    = pc + 1;
+            state_d = S_EXEC;
           end else begin
             imm   <= code_rdata;
-            pc    <= pc + 1;
-            state <= S_EXEC;
+            pc_d    = pc + 1;
+            state_d = S_EXEC;
           end
         end
 
@@ -1148,11 +1339,11 @@ module ocaml4142_vm_rtl #(
         S_EXEC: begin
 
 
-          state <= S_DONE;
+          state_d = S_DONE;
 
           if (!rd_phase && alloc_need != 0 && {1'b0, hp} + alloc_need > hp_limit) begin
             gc_need <= alloc_need;  // collect, then run this instruction again
-            state <= S_GC_START;
+            state_d = S_GC_START;
           end else
           unique case (opcode)
 
@@ -1164,7 +1355,7 @@ module ocaml4142_vm_rtl #(
             ACC0: begin
               temp_stack_addr <= sp + 0;
               next_state_after_mem <= S_DONE;
-              state <= S_STACK_READ;
+              state_d = S_STACK_READ;
             end
 
 
@@ -1174,58 +1365,58 @@ module ocaml4142_vm_rtl #(
             ACC1: begin
               temp_stack_addr <= sp + 1;
               next_state_after_mem <= S_DONE;
-              state <= S_STACK_READ;
+              state_d = S_STACK_READ;
             end
 
             ACC2: begin
               temp_stack_addr <= sp + 2;
               next_state_after_mem <= S_DONE;
-              state <= S_STACK_READ;
+              state_d = S_STACK_READ;
             end
 
             ACC3: begin
               temp_stack_addr <= sp + 3;
               next_state_after_mem <= S_DONE;
-              state <= S_STACK_READ;
+              state_d = S_STACK_READ;
             end
 
             ACC4: begin
               temp_stack_addr <= sp + 4;
               next_state_after_mem <= S_DONE;
-              state <= S_STACK_READ;
+              state_d = S_STACK_READ;
             end
 
             ACC5: begin
               temp_stack_addr <= sp + 5;
               next_state_after_mem <= S_DONE;
-              state <= S_STACK_READ;
+              state_d = S_STACK_READ;
             end
 
             ACC6: begin
               temp_stack_addr <= sp + 6;
               next_state_after_mem <= S_DONE;
-              state <= S_STACK_READ;
+              state_d = S_STACK_READ;
             end
 
             ACC7: begin
               temp_stack_addr <= sp + 7;
               next_state_after_mem <= S_DONE;
-              state <= S_STACK_READ;
+              state_d = S_STACK_READ;
             end
 
             ACC: begin
               temp_stack_addr <= sp + imm;
               next_state_after_mem <= S_DONE;
-              state <= S_STACK_READ;
+              state_d = S_STACK_READ;
             end
 
 
 
 
             APPLY: begin
-              extra_args <= imm - 1;
+              extra_args_d = imm - 1;
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1;  // Read closure[1]
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_APPLY1_SETPC;
             end
 
@@ -1238,13 +1429,13 @@ module ocaml4142_vm_rtl #(
             end else begin
               stack_write(sp - 3, st_rd_a);
               op_cycle_count <= 0;
-              state          <= S_APPLY1_WRITE_FRAME;
+              state_d          = S_APPLY1_WRITE_FRAME;
             end
 
 
             PUSH_RETADDR: begin
               op_cycle_count <= 0;
-              state <= S_PUSH_RETADDR_WRITE_FRAME;
+              state_d = S_PUSH_RETADDR_WRITE_FRAME;
             end
 
 
@@ -1293,7 +1484,7 @@ module ocaml4142_vm_rtl #(
               stack_write(sp - 3, st_rd_a);
               temp_arg2 <= st_rd_b;  // written next cycle: one stack write per cycle
               op_cycle_count <= 0;
-              state <= (opcode == APPLY2) ? S_APPLY2_WRITE_FRAME : S_APPLY3_WRITE_FRAME;
+              state_d = (opcode == APPLY2) ? S_APPLY2_WRITE_FRAME : S_APPLY3_WRITE_FRAME;
             end
 
 
@@ -1367,8 +1558,8 @@ module ocaml4142_vm_rtl #(
               hold_for_read();
             end else begin
               temp_arg1 <= st_rd_a;
-              sp        <= sp + imm - 1;
-              state     <= S_APPTERM1_WRITE;
+              sp_d        = sp + imm - 1;
+              state_d     = S_APPTERM1_WRITE;
             end
 
 
@@ -1399,7 +1590,7 @@ module ocaml4142_vm_rtl #(
               temp_stack_addr <= sp;
               imm_b <= 2;
               op_cycle_count <= 0;
-              state <= S_APPTERM2_READ_ARGS;
+              state_d = S_APPTERM2_READ_ARGS;
             end
 
 
@@ -1450,14 +1641,14 @@ module ocaml4142_vm_rtl #(
             // (the destination is never below the source), then a jump.
             APPTERM: begin
               op_cycle_count <= imm - 1;
-              state <= S_APPTERM_COPY;
+              state_d = S_APPTERM_COPY;
             end
 
             APPTERM3: begin
               temp_stack_addr <= sp;
               imm_b <= 3;
               op_cycle_count <= 0;
-              state <= S_APPTERM3_READ_ARGS;
+              state_d = S_APPTERM3_READ_ARGS;
             end
 
 
@@ -1514,7 +1705,7 @@ module ocaml4142_vm_rtl #(
 
 
             NEGINT: begin
-              accu <= Val_int(-Int_val(accu));
+              accu_d = Val_int(-Int_val(accu));
             end
 
             ADDINT:
@@ -1522,8 +1713,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              accu <= Val_int(Int_val(accu) + Int_val(st_rd_a));
-              sp   <= sp + 1;
+              accu_d = Val_int(Int_val(accu) + Int_val(st_rd_a));
+              sp_d   = sp + 1;
             end
 
             SUBINT:
@@ -1531,8 +1722,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              accu <= Val_int(Int_val(accu) - Int_val(st_rd_a));
-              sp   <= sp + 1;
+              accu_d = Val_int(Int_val(accu) - Int_val(st_rd_a));
+              sp_d   = sp + 1;
             end
 
             MULINT:
@@ -1547,8 +1738,8 @@ module ocaml4142_vm_rtl #(
               // cycles on an instruction the programs here rarely execute.
               mul_a <= Int_val(accu);
               mul_b <= Int_val(st_rd_a);
-              sp    <= sp + 1;
-              state <= S_MUL_MUL;
+              sp_d    = sp + 1;
+              state_d = S_MUL_MUL;
             end
 
             DIVINT:
@@ -1556,11 +1747,11 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              sp <= sp + 1;
-              if (Int_val(st_rd_a) == 0) state <= S_ZERO_DIVIDE;
+              sp_d = sp + 1;
+              if (Int_val(st_rd_a) == 0) state_d = S_ZERO_DIVIDE;
               else begin
                 div_start(Int_val(accu), Int_val(st_rd_a), 1'b0);
-                state <= S_DIV_ITER;
+                state_d = S_DIV_ITER;
               end
             end
 
@@ -1569,11 +1760,11 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              sp <= sp + 1;
-              if (Int_val(st_rd_a) == 0) state <= S_ZERO_DIVIDE;
+              sp_d = sp + 1;
+              if (Int_val(st_rd_a) == 0) state_d = S_ZERO_DIVIDE;
               else begin
                 div_start(Int_val(accu), Int_val(st_rd_a), 1'b1);
-                state <= S_DIV_ITER;
+                state_d = S_DIV_ITER;
               end
             end
 
@@ -1582,8 +1773,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              accu <= Val_int(Int_val(accu) & Int_val(st_rd_a));
-              sp   <= sp + 1;
+              accu_d = Val_int(Int_val(accu) & Int_val(st_rd_a));
+              sp_d   = sp + 1;
             end
 
             ORINT:
@@ -1591,8 +1782,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              accu <= Val_int(Int_val(accu) | Int_val(st_rd_a));
-              sp   <= sp + 1;
+              accu_d = Val_int(Int_val(accu) | Int_val(st_rd_a));
+              sp_d   = sp + 1;
             end
 
             XORINT:
@@ -1600,8 +1791,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              accu <= Val_int(Int_val(accu) ^ Int_val(st_rd_a));
-              sp   <= sp + 1;
+              accu_d = Val_int(Int_val(accu) ^ Int_val(st_rd_a));
+              sp_d   = sp + 1;
             end
 
             LSLINT:
@@ -1609,8 +1800,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              accu <= Val_int(Int_val(accu) << Int_val(st_rd_a));
-              sp   <= sp + 1;
+              accu_d = Val_int(Int_val(accu) << Int_val(st_rd_a));
+              sp_d   = sp + 1;
             end
 
             LSRINT:
@@ -1618,8 +1809,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              accu <= Val_int(Int_val(accu) >>> Int_val(st_rd_a));
-              sp   <= sp + 1;
+              accu_d = {{(VALUEW-32){1'b0}}, (accu[31:0] >> Int_val(st_rd_a)) | 32'd1};  // unsigned: Int_val would shift the sign in
+              sp_d   = sp + 1;
             end
 
             ASRINT:
@@ -1627,8 +1818,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              accu <= Val_int($signed(Int_val(accu)) >>> Int_val(st_rd_a));
-              sp   <= sp + 1;
+              accu_d = Val_int($signed(Int_val(accu)) >>> Int_val(st_rd_a));
+              sp_d   = sp + 1;
             end
 
 
@@ -1637,8 +1828,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else if (accu[0] || st_rd_a[0]) begin
-              accu <= (accu == st_rd_a) ? VAL_TRUE : VAL_FALSE;
-              sp   <= sp + 1;
+              accu_d = (accu == st_rd_a) ? VAL_TRUE : VAL_FALSE;
+              sp_d   = sp + 1;
             end else begin
               // two blocks: if they are boxed doubles this is a float
               // comparison.  A language whose operators are shared between
@@ -1648,7 +1839,7 @@ module ocaml4142_vm_rtl #(
               cmp_fp_op <= FP_EQ;
               cmp_negate <= 1'b0;
               temp_heap_addr <= Heap_index_of_ptr(accu);
-              state <= S_CMP_TAG;
+              state_d = S_CMP_TAG;
             end
 
             NEQ:
@@ -1656,8 +1847,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else if (accu[0] || st_rd_a[0]) begin
-              accu <= (accu != st_rd_a) ? VAL_TRUE : VAL_FALSE;
-              sp   <= sp + 1;
+              accu_d = (accu != st_rd_a) ? VAL_TRUE : VAL_FALSE;
+              sp_d   = sp + 1;
             end else begin
               // two blocks: if they are boxed doubles this is a float
               // comparison.  A language whose operators are shared between
@@ -1667,7 +1858,7 @@ module ocaml4142_vm_rtl #(
               cmp_fp_op <= FP_EQ;
               cmp_negate <= 1'b1;
               temp_heap_addr <= Heap_index_of_ptr(accu);
-              state <= S_CMP_TAG;
+              state_d = S_CMP_TAG;
             end
 
             LTINT:
@@ -1675,8 +1866,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else if (accu[0] || st_rd_a[0]) begin
-              accu <= (Int_val(accu) < Int_val(st_rd_a)) ? VAL_TRUE : VAL_FALSE;
-              sp   <= sp + 1;
+              accu_d = (Int_val(accu) < Int_val(st_rd_a)) ? VAL_TRUE : VAL_FALSE;
+              sp_d   = sp + 1;
             end else begin
               // two blocks: if they are boxed doubles this is a float
               // comparison.  A language whose operators are shared between
@@ -1686,7 +1877,7 @@ module ocaml4142_vm_rtl #(
               cmp_fp_op <= FP_LT;
               cmp_negate <= 1'b0;
               temp_heap_addr <= Heap_index_of_ptr(accu);
-              state <= S_CMP_TAG;
+              state_d = S_CMP_TAG;
             end
 
             LEINT:
@@ -1694,8 +1885,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else if (accu[0] || st_rd_a[0]) begin
-              accu <= (Int_val(accu) <= Int_val(st_rd_a)) ? VAL_TRUE : VAL_FALSE;
-              sp   <= sp + 1;
+              accu_d = (Int_val(accu) <= Int_val(st_rd_a)) ? VAL_TRUE : VAL_FALSE;
+              sp_d   = sp + 1;
             end else begin
               // two blocks: if they are boxed doubles this is a float
               // comparison.  A language whose operators are shared between
@@ -1705,7 +1896,7 @@ module ocaml4142_vm_rtl #(
               cmp_fp_op <= FP_LE;
               cmp_negate <= 1'b0;
               temp_heap_addr <= Heap_index_of_ptr(accu);
-              state <= S_CMP_TAG;
+              state_d = S_CMP_TAG;
             end
 
             GTINT:
@@ -1713,8 +1904,8 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              accu <= (Int_val(accu) > Int_val(st_rd_a)) ? VAL_TRUE : VAL_FALSE;
-              sp   <= sp + 1;
+              accu_d = (Int_val(accu) > Int_val(st_rd_a)) ? VAL_TRUE : VAL_FALSE;
+              sp_d   = sp + 1;
             end
 
             GEINT:
@@ -1722,49 +1913,49 @@ module ocaml4142_vm_rtl #(
               stack_read_a(sp);  // tos
               hold_for_read();
             end else begin
-              accu <= (Int_val(accu) >= Int_val(st_rd_a)) ? VAL_TRUE : VAL_FALSE;
-              sp   <= sp + 1;
+              accu_d = (Int_val(accu) >= Int_val(st_rd_a)) ? VAL_TRUE : VAL_FALSE;
+              sp_d   = sp + 1;
             end
 
 
-            CONST0:   accu <= Val_int(0);
-            CONST1:   accu <= Val_int(1);
-            CONST2:   accu <= Val_int(2);
-            CONST3:   accu <= Val_int(3);
-            CONSTINT: accu <= Val_int($signed(imm));
+            CONST0:   accu_d = Val_int(0);
+            CONST1:   accu_d = Val_int(1);
+            CONST2:   accu_d = Val_int(2);
+            CONST3:   accu_d = Val_int(3);
+            CONSTINT: accu_d = Val_int($signed(imm));
 
 
-            OFFSETINT: accu <= Val_int(Int_val(accu) + $signed(imm));
+            OFFSETINT: accu_d = Val_int(Int_val(accu) + $signed(imm));
 
 
             PUSHCONST0: begin
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(sp-1, accu);
-              accu <= Val_int(0);
+              accu_d = Val_int(0);
             end
 
             PUSHCONST1: begin
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(sp-1, accu);
-              accu <= Val_int(1);
+              accu_d = Val_int(1);
             end
 
             PUSHCONST2: begin
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(sp-1, accu);
-              accu <= Val_int(2);
+              accu_d = Val_int(2);
             end
 
             PUSHCONST3: begin
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(sp-1, accu);
-              accu <= Val_int(3);
+              accu_d = Val_int(3);
             end
 
             PUSHCONSTINT: begin
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(sp-1, accu);
-              accu <= Val_int($signed(imm));
+              accu_d = Val_int($signed(imm));
             end
 
 
@@ -1773,80 +1964,84 @@ module ocaml4142_vm_rtl #(
 
             ASSIGN: begin
               stack_write(sp+imm, accu);
-              accu  <= VAL_UNIT;
-              state <= S_DONE;
+              accu_d  = VAL_UNIT;
+              state_d = S_DONE;
             end
 
 
 
 
 
-            BOOLNOT: accu <= (accu == VAL_FALSE) ? VAL_TRUE : VAL_FALSE;
+            BOOLNOT: accu_d = (accu == VAL_FALSE) ? VAL_TRUE : VAL_FALSE;
+
+            // ISINT: is accu an immediate?  ocamlc emits it for a match on a type with one constant
+            // constructor and several others, such as Coq's Z (Z0 | Zpos | Zneg).
+            ISINT: accu_d = accu[0] ? VAL_TRUE : VAL_FALSE;
 
             BRANCH: begin
-              pc <= pc + $signed(offset) - 1;
+              pc_d = pc + $signed(offset) - 1;
             end
 
             BRANCHIF: begin
               if (accu != VAL_FALSE) begin
-                pc <= pc + $signed(offset) - 1;
+                pc_d = pc + $signed(offset) - 1;
               end
             end
 
             BRANCHIFNOT: begin
               if (accu == VAL_FALSE) begin
-                pc <= pc + $signed(offset) - 1;
+                pc_d = pc + $signed(offset) - 1;
               end
             end
 
 
 
 
-            BEQ: begin
-              if ($signed(imm) == Int_val(accu)) begin
-                pc <= pc + $signed(offset) - 1;
+            BEQ: begin  // an integer constant against a value that may be a block, whose address must not be read as one
+              if (accu[0] && $signed(imm) == Int_val(accu)) begin
+                pc_d = pc + $signed(offset) - 1;
               end
             end
 
             BNEQ: begin
-              if ($signed(imm) != Int_val(accu)) begin
-                pc <= pc + $signed(offset) - 1;
+              if (!accu[0] || $signed(imm) != Int_val(accu)) begin
+                pc_d = pc + $signed(offset) - 1;
               end
             end
 
             BLTINT: begin
               if ($signed(imm) < Int_val(accu)) begin
-                pc <= pc + $signed(offset) - 1;
+                pc_d = pc + $signed(offset) - 1;
               end
             end
 
             BLEINT: begin
               if ($signed(imm) <= Int_val(accu)) begin
-                pc <= pc + $signed(offset) - 1;
+                pc_d = pc + $signed(offset) - 1;
               end
             end
 
             BGTINT: begin
               if ($signed(imm) > Int_val(accu)) begin
-                pc <= pc + $signed(offset) - 1;
+                pc_d = pc + $signed(offset) - 1;
               end
             end
 
             BGEINT: begin
               if ($signed(imm) >= Int_val(accu)) begin
-                pc <= pc + $signed(offset) - 1;
+                pc_d = pc + $signed(offset) - 1;
               end
             end
 
             BULTINT: begin
               if ($unsigned($signed(imm)) < $unsigned(Int_val(accu))) begin
-                pc <= pc + $signed(offset) - 1;
+                pc_d = pc + $signed(offset) - 1;
               end
             end
 
             BUGEINT: begin
               if ($unsigned($signed(imm)) >= $unsigned(Int_val(accu))) begin
-                pc <= pc + $signed(offset) - 1;
+                pc_d = pc + $signed(offset) - 1;
               end
             end
 
@@ -1857,11 +2052,11 @@ module ocaml4142_vm_rtl #(
             SWITCH:
             if (accu[0]) begin
               temp_index <= Int_val(accu);
-              pc <= pc + Int_val(accu);
-              state <= S_SWITCH_JUMP;
+              pc_d = pc + Int_val(accu);
+              state_d = S_SWITCH_JUMP;
             end else begin
               temp_heap_addr <= Heap_index_of_ptr(accu);  // the tag is in the header
-              state <= S_SWITCH_TAG;
+              state_d = S_SWITCH_TAG;
             end
 
 
@@ -1870,7 +2065,7 @@ module ocaml4142_vm_rtl #(
             // to the caller.  RESTART (just before GRAB) unpacks one again.
             GRAB:
             if (extra_args >= imm) begin
-              extra_args <= extra_args - imm;
+              extra_args_d = extra_args - imm;
             end else begin
               alloc_wosize <= 3 + 1 + extra_args;
               alloc_tag <= TAG_CLOSURE;
@@ -1880,18 +2075,18 @@ module ocaml4142_vm_rtl #(
               alloc_code <= pc - 3;  // the RESTART before this GRAB
               alloc_push_result <= 1'b0;
               alloc_then_return <= 1'b1;
-              state <= S_ALLOC_HDR;
+              state_d = S_ALLOC_HDR;
             end
 
             RESTART: begin
               temp_heap_addr <= Heap_index_of_ptr(env);
-              state <= S_RESTART_HDR;
+              state_d = S_RESTART_HDR;
             end
 
 
             STOP: begin
 
-              state <= S_DONE;
+              state_d = S_DONE;
             end
 
 
@@ -1901,31 +2096,31 @@ module ocaml4142_vm_rtl #(
             ENVACC1: begin
               temp_heap_addr <= Heap_index_of_ptr(env) + 1 + 1;
               next_state_after_mem <= S_DONE;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_ENVACC_DONE;
             end
 
             ENVACC2: begin
               temp_heap_addr <= Heap_index_of_ptr(env) + 1 + 2;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_ENVACC_DONE;
             end
 
             ENVACC3: begin
               temp_heap_addr <= Heap_index_of_ptr(env) + 1 + 3;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_ENVACC_DONE;
             end
 
             ENVACC4: begin
               temp_heap_addr <= Heap_index_of_ptr(env) + 1 + 4;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_ENVACC_DONE;
             end
 
             ENVACC: begin
               temp_heap_addr <= Heap_index_of_ptr(env) + 1 + imm;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_ENVACC_DONE;
             end
 
@@ -1935,31 +2130,31 @@ module ocaml4142_vm_rtl #(
 
             GETFIELD0: begin
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1 + 0;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_GETFIELD_DONE;
             end
 
             GETFIELD1: begin
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1 + 1;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_GETFIELD_DONE;
             end
 
             GETFIELD2: begin
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1 + 2;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_GETFIELD_DONE;
             end
 
             GETFIELD3: begin
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1 + 3;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_GETFIELD_DONE;
             end
 
             GETFIELD: begin
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1 + imm;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_GETFIELD_DONE;
             end
 
@@ -1969,18 +2164,18 @@ module ocaml4142_vm_rtl #(
 
             PUSHTRAP: begin
               op_cycle_count <= 0;
-              state <= S_PUSHTRAP_WRITE_FRAME;
+              state_d = S_PUSHTRAP_WRITE_FRAME;
             end
 
-            POPTRAP: state <= S_POPTRAP;
+            POPTRAP: state_d = S_POPTRAP;
 
             // RERAISE and RAISE_NOTRACE differ only in the backtrace, which
             // this machine does not keep.
-            RAISE, RERAISE, RAISE_NOTRACE: state <= S_RAISE_ENTER;
+            RAISE, RERAISE, RAISE_NOTRACE: state_d = S_RAISE_ENTER;
 
             GETGLOBAL: begin
               temp_globals_addr <= imm[GLOBALS_AW-1:0];
-              state <= S_GLOBALS_READ;
+              state_d = S_GLOBALS_READ;
               next_state_after_mem <= S_DONE;
             end
 
@@ -1989,8 +2184,8 @@ module ocaml4142_vm_rtl #(
 
             SETGLOBAL: begin
               globals_write(imm[GLOBALS_AW-1:0], accu);
-              accu <= VAL_UNIT;
-              state <= S_DONE;
+              accu_d = VAL_UNIT;
+              state_d = S_DONE;
             end
 
 
@@ -2007,7 +2202,7 @@ module ocaml4142_vm_rtl #(
               alloc_use_accu <= 1'b1;
               alloc_push_result <= 1'b0;
               alloc_then_return <= 1'b0;
-              state <= S_ALLOC_HDR;
+              state_d = S_ALLOC_HDR;
             end
 
 
@@ -2077,7 +2272,7 @@ module ocaml4142_vm_rtl #(
               hold_for_read();
             end else begin
               heap_write(Heap_index_of_ptr(accu) + 1, hm_rd_a + (imm << 1));
-              accu <= VAL_UNIT;
+              accu_d = VAL_UNIT;
             end
 
 
@@ -2091,8 +2286,8 @@ module ocaml4142_vm_rtl #(
 
 
             POP: begin
-              sp <= sp + imm;
-              state <= S_DONE;
+              sp_d = sp + imm;
+              state_d = S_DONE;
             end
 
 
@@ -2100,9 +2295,9 @@ module ocaml4142_vm_rtl #(
 
 
             PUSH: begin
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(sp-1, accu);
-              state <= S_DONE;
+              state_d = S_DONE;
             end
 
 
@@ -2111,47 +2306,47 @@ module ocaml4142_vm_rtl #(
 
             PUSHACC0: begin
               temp_stack_addr <= sp - 1;
-              state <= S_PUSHACC_WRITE;
+              state_d = S_PUSHACC_WRITE;
             end
 
             PUSHACC1: begin
               temp_stack_addr <= sp + 0;
-              state <= S_PUSHACC_WRITE;
+              state_d = S_PUSHACC_WRITE;
             end
 
             PUSHACC2: begin
               temp_stack_addr <= sp + 1;
-              state <= S_PUSHACC_WRITE;
+              state_d = S_PUSHACC_WRITE;
             end
 
             PUSHACC3: begin
               temp_stack_addr <= sp + 2;
-              state <= S_PUSHACC_WRITE;
+              state_d = S_PUSHACC_WRITE;
             end
 
             PUSHACC4: begin
               temp_stack_addr <= sp + 3;
-              state <= S_PUSHACC_WRITE;
+              state_d = S_PUSHACC_WRITE;
             end
 
             PUSHACC5: begin
               temp_stack_addr <= sp + 4;
-              state <= S_PUSHACC_WRITE;
+              state_d = S_PUSHACC_WRITE;
             end
 
             PUSHACC6: begin
               temp_stack_addr <= sp + 5;
-              state <= S_PUSHACC_WRITE;
+              state_d = S_PUSHACC_WRITE;
             end
 
             PUSHACC7: begin
               temp_stack_addr <= sp + 6;
-              state <= S_PUSHACC_WRITE;
+              state_d = S_PUSHACC_WRITE;
             end
 
             PUSHACC: begin
               temp_stack_addr <= sp + imm - 1;
-              state <= S_PUSHACC_WRITE;
+              state_d = S_PUSHACC_WRITE;
             end
 
 
@@ -2159,42 +2354,42 @@ module ocaml4142_vm_rtl #(
 
 
             PUSHENVACC1: begin
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(sp-1, accu);
               temp_heap_addr <= Heap_index_of_ptr(env) + 1 + 1;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_ENVACC_DONE;
             end
 
             PUSHENVACC2: begin
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(sp-1, accu);
               temp_heap_addr <= Heap_index_of_ptr(env) + 1 + 2;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_ENVACC_DONE;
             end
 
             PUSHENVACC3: begin
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(sp-1, accu);
               temp_heap_addr <= Heap_index_of_ptr(env) + 1 + 3;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_ENVACC_DONE;
             end
 
             PUSHENVACC4: begin
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(sp-1, accu);
               temp_heap_addr <= Heap_index_of_ptr(env) + 1 + 4;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_ENVACC_DONE;
             end
 
             PUSHENVACC: begin
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(sp-1, accu);
               temp_heap_addr <= Heap_index_of_ptr(env) + 1 + imm;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_ENVACC_DONE;
             end
 
@@ -2203,9 +2398,9 @@ module ocaml4142_vm_rtl #(
 
 
             PUSHOFFSETCLOSURE: begin
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(sp-1, accu);
-              accu <= env + (Sext32(imm) << 2);   // a sibling before this closure has a negative offset
+              accu_d = env + (Sext32(imm) << 2);   // a sibling before this closure has a negative offset
             end
 
 
@@ -2214,14 +2409,14 @@ module ocaml4142_vm_rtl #(
 
             RETURN:
             if (extra_args != 0) begin  // over-application: apply the result
-              sp <= sp + imm;
-              extra_args <= extra_args - 1;
+              sp_d = sp + imm;
+              extra_args_d = extra_args - 1;
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_APPLY1_SETPC;  // pc = Code_val(accu), env = accu
             end else begin
               op_cycle_count <= 0;
-              state <= S_RETURN_READ_FRAME;
+              state_d = S_RETURN_READ_FRAME;
             end
 
 
@@ -2262,9 +2457,9 @@ module ocaml4142_vm_rtl #(
               hold_for_read();
             end else begin
               heap_write(Heap_index_of_ptr(accu) + 1 + 0, st_rd_a);
-              sp <= sp + 1;  // Field(accu, n) = *sp++; accu = unit
-              accu <= VAL_UNIT;
-              state <= S_DONE;
+              sp_d = sp + 1;  // Field(accu, n) = *sp++; accu = unit
+              accu_d = VAL_UNIT;
+              state_d = S_DONE;
             end
 
             SETFIELD1:
@@ -2273,9 +2468,9 @@ module ocaml4142_vm_rtl #(
               hold_for_read();
             end else begin
               heap_write(Heap_index_of_ptr(accu) + 1 + 1, st_rd_a);
-              sp <= sp + 1;  // Field(accu, n) = *sp++; accu = unit
-              accu <= VAL_UNIT;
-              state <= S_DONE;
+              sp_d = sp + 1;  // Field(accu, n) = *sp++; accu = unit
+              accu_d = VAL_UNIT;
+              state_d = S_DONE;
             end
 
             SETFIELD2:
@@ -2284,9 +2479,9 @@ module ocaml4142_vm_rtl #(
               hold_for_read();
             end else begin
               heap_write(Heap_index_of_ptr(accu) + 1 + 2, st_rd_a);
-              sp <= sp + 1;  // Field(accu, n) = *sp++; accu = unit
-              accu <= VAL_UNIT;
-              state <= S_DONE;
+              sp_d = sp + 1;  // Field(accu, n) = *sp++; accu = unit
+              accu_d = VAL_UNIT;
+              state_d = S_DONE;
             end
 
             SETFIELD3:
@@ -2295,9 +2490,9 @@ module ocaml4142_vm_rtl #(
               hold_for_read();
             end else begin
               heap_write(Heap_index_of_ptr(accu) + 1 + 3, st_rd_a);
-              sp <= sp + 1;  // Field(accu, n) = *sp++; accu = unit
-              accu <= VAL_UNIT;
-              state <= S_DONE;
+              sp_d = sp + 1;  // Field(accu, n) = *sp++; accu = unit
+              accu_d = VAL_UNIT;
+              state_d = S_DONE;
             end
 
             SETFIELD:
@@ -2306,14 +2501,14 @@ module ocaml4142_vm_rtl #(
               hold_for_read();
             end else begin
               heap_write(Heap_index_of_ptr(accu) + 1 + imm, st_rd_a);
-              sp <= sp + 1;  // Field(accu, n) = *sp++; accu = unit
-              accu <= VAL_UNIT;
-              state <= S_DONE;
+              sp_d = sp + 1;  // Field(accu, n) = *sp++; accu = unit
+              accu_d = VAL_UNIT;
+              state_d = S_DONE;
             end
 
             VECTLENGTH: begin
               temp_heap_addr <= Heap_index_of_ptr(accu);
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_VECTLENGTH_CALC;
             end
 
@@ -2325,8 +2520,8 @@ module ocaml4142_vm_rtl #(
             end else begin
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1 + st_rd_a[HEAP_AW+2:3];
               str_byte <= st_rd_a[2:1];
-              sp <= sp + 1;
-              state <= S_STRGET_READ;
+              sp_d = sp + 1;
+              state_d = S_STRGET_READ;
             end
 
             // SETBYTESCHAR: accu.[Int_val sp[0]] <- Int_val sp[1]; pops both; accu = unit
@@ -2339,9 +2534,9 @@ module ocaml4142_vm_rtl #(
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1 + st_rd_a[HEAP_AW+2:3];
               str_byte <= st_rd_a[2:1];
               byte_value <= st_rd_b[8:1];
-              sp <= sp + 2;
-              accu <= VAL_UNIT;
-              state <= S_BYTESET_RMW;
+              sp_d = sp + 2;
+              accu_d = VAL_UNIT;
+              state_d = S_BYTESET_RMW;
             end
 
             // SETVECTITEM: accu.(Int_val sp[0]) <- sp[1]; pops both
@@ -2354,7 +2549,7 @@ module ocaml4142_vm_rtl #(
               temp_index <= Int_val(st_rd_a);
               temp_value <= st_rd_b;
               temp_base_ptr <= accu;
-              state <= S_SETVECTITEM_WRITE;
+              state_d = S_SETVECTITEM_WRITE;
             end
 
             GETVECTITEM:
@@ -2364,10 +2559,10 @@ module ocaml4142_vm_rtl #(
             end else begin
               temp_index <= Int_val(st_rd_a);  // Get index from stack
               temp_array_ptr <= accu;  // Save array pointer
-              sp <= sp + 1;  // Pop index from stack
+              sp_d = sp + 1;  // Pop index from stack
               // Read from array[index + 1] (skip header at index 0)
               temp_heap_addr <= Heap_index_of_ptr(accu) + Int_val(st_rd_a) + 1;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_GETVECTITEM_DONE;
             end
 
@@ -2377,10 +2572,10 @@ module ocaml4142_vm_rtl #(
                 16'h103: caml_ml_open_descriptor_in();
                 16'h104: caml_ml_open_descriptor_out();
                 16'h136: begin  // caml_obj_dup: copy a block (array literals)
-                  if (accu[0]) state <= S_DONE;  // an immediate is its own copy
+                  if (accu[0]) state_d = S_DONE;  // an immediate is its own copy
                   else begin
                     temp_heap_addr <= Heap_index_of_ptr(accu);
-                    state <= S_DUP_HDR;
+                    state_d = S_DUP_HDR;
                   end
                 end
                 16'h052: begin  // caml_create_bytes len: zero-filled, padded like a string
@@ -2389,24 +2584,24 @@ module ocaml4142_vm_rtl #(
                   temp_index <= Int_val(accu);
                   heap_write(hp, Make_header((Int_val(accu) >> 2) + 1, STRING_TAG));
                   alloc_i <= 0;
-                  state <= S_CREATE_BYTES;
+                  state_d = S_CREATE_BYTES;
                 end
                 16'h164: ;  // caml_string_of_bytes: the same block (safe-string)
                 16'h0f7, 16'h116: begin  // caml_ml_bytes_length, caml_ml_string_length
                   temp_heap_addr <= Heap_index_of_ptr(accu);
-                  state <= S_STRLEN_HDR;
+                  state_d = S_STRLEN_HDR;
                 end
                 16'h193: begin  // vm_io_read addr
                   trap_valid <= 1'b1;
                   trap_prim  <= TRAP_IO_READ;
                   trap_arg0  <= Int_val(accu);
-                  state      <= S_IO_WAIT;
+                  state_d      = S_IO_WAIT;
                 end
                 // caml_ensure_stack_capacity: ocamlc emits this ahead of any
                 // code block whose stack use passes its threshold -- a module
                 // with enough top-level definitions does it.  The stack here is
                 // a fixed block RAM, so there is nothing to grow: answer unit.
-                16'h05a: accu <= VAL_UNIT;
+                16'h05a: accu_d = VAL_UNIT;
                 // The float primitives that take one operand.  gt and ge are
                 // lt and le with the operands the other way round, and neq
                 // is eq negated, so the peripheral needs neither.
@@ -2416,14 +2611,14 @@ module ocaml4142_vm_rtl #(
                 16'h077: fp_begin(FP_OF_INT, 1'b1, 1'b1, 1'b1, 1'b0);  // caml_float_of_int
                 16'h0e1: fp_begin(FP_TO_INT, 1'b1, 1'b0, 1'b0, 1'b0);  // caml_int_of_float
                 16'h084: begin  // caml_fresh_oo_id: the next identity
-                  accu  <= Val_int(oo_id);
-                  oo_id <= oo_id + 1;
+                  accu_d  = Val_int(oo_id);
+                  oo_id_d = oo_id + 1;
                 end
                 default: begin
                   `ifndef SYNTHESIS
                   $display("Unsupported C_CALL1: 0x%x", imm);
                   `endif
-                  accu <= VAL_UNIT;
+                  accu_d = VAL_UNIT;
                 end
               endcase
             end
@@ -2440,22 +2635,22 @@ module ocaml4142_vm_rtl #(
                   // header, not the field, and decide there
                   temp_index     <= Int_val(st_rd_a);
                   temp_heap_addr <= Heap_index_of_ptr(accu);
-                  state <= S_HEAP_READ;
+                  state_d = S_HEAP_READ;
                   next_state_after_mem <= S_ARRBOUND_GET;
                 end
                 16'h0f1: begin  // caml_make_vect len init: Atom(0) for 0, else len fields all init; a length outside 0..65535 raises Invalid_argument
-                  if (Int_val(accu) < 0 || Int_val(accu) > 65535) state <= S_BOUND_ERROR;
+                  if (Int_val(accu) < 0 || Int_val(accu) > 65535) state_d = S_BOUND_ERROR;
                   else if (Int_val(accu) == 0) begin
                     alloc_wosize <= '0; alloc_tag <= '0; alloc_prefix <= 0; alloc_nfuncs <= 0; alloc_use_accu <= 1'b0;
                     alloc_push_result <= 1'b0; alloc_then_return <= 1'b0;
-                    state <= S_ALLOC_HDR;
+                    state_d = S_ALLOC_HDR;
                   end else begin
                     vec_init     <= st_rd_a;
                     alloc_base   <= hp;
                     alloc_wosize <= Int_val(accu);
                     heap_write(hp, Make_header(Int_val(accu), 0));
                     alloc_i <= 0;
-                    state <= S_MAKEVECT;
+                    state_d = S_MAKEVECT;
                   end
                 end
                 16'h15b, 16'h03a: caml_string_get();  // caml_string_get, caml_bytes_get
@@ -2463,7 +2658,7 @@ module ocaml4142_vm_rtl #(
                   temp_heap_addr <= Heap_index_of_ptr(accu);
                   str2_addr <= Heap_index_of_ptr(st_rd_a);
                   streq_negate <= imm == 16'h163;
-                  state <= S_STREQ_HDR;
+                  state_d = S_STREQ_HDR;
                 end
                 16'h003: fp_begin(FP_ADD, 1'b0, 1'b0, 1'b1, 1'b0);  // caml_add_float
                 16'h166: fp_begin(FP_SUB, 1'b0, 1'b0, 1'b1, 1'b0);  // caml_sub_float
@@ -2478,16 +2673,16 @@ module ocaml4142_vm_rtl #(
                   trap_prim  <= TRAP_IO_WRITE;
                   trap_arg0  <= Int_val(accu);
                   trap_arg1  <= Int_val(st_rd_a);
-                  state      <= S_IO_WAIT;
+                  state_d      = S_IO_WAIT;
                 end
                 default: begin
                   `ifndef SYNTHESIS
                   $display("Unsupported C_CALL2: 0x%x", imm);
                   `endif
-                  accu <= VAL_UNIT;
+                  accu_d = VAL_UNIT;
                 end
               endcase
-              sp += 1;
+              sp_d = sp + 1;
             end
 
             C_CALL3:
@@ -2500,10 +2695,10 @@ module ocaml4142_vm_rtl #(
                 temp_base_ptr <= accu;
                 temp_index    <= Int_val(st_rd_a);
                 byte_value    <= st_rd_b[8:1];
-                sp   <= sp + 2;
-                accu <= VAL_UNIT;
+                sp_d   = sp + 2;
+                accu_d = VAL_UNIT;
                 bound_next <= S_BYTESET_RMW;
-                state      <= S_STRBOUND_HDR;
+                state_d      = S_STRBOUND_HDR;
               end
             end else if (imm == 16'h00f || imm == 16'h00e) begin  // caml_array_set_addr, caml_array_set
               if (!rd_phase) begin
@@ -2515,33 +2710,33 @@ module ocaml4142_vm_rtl #(
                 temp_value <= st_rd_b;
                 temp_base_ptr <= accu;
                 temp_heap_addr <= Heap_index_of_ptr(accu);
-                state <= S_HEAP_READ;             // the header, to check the index
+                state_d = S_HEAP_READ;             // the header, to check the index
                 next_state_after_mem <= S_ARRBOUND_SET;
               end
             end else begin
               `ifndef SYNTHESIS
               $display("Unsupported C_CALL3: 0x%x", imm);
               `endif
-              accu <= VAL_UNIT;
-              sp += 2;
+              accu_d = VAL_UNIT;
+              sp_d = sp + 2;
             end
 
             C_CALL4: begin
 
-              accu <= VAL_UNIT;
-              sp += 3;
+              accu_d = VAL_UNIT;
+              sp_d = sp + 3;
             end
 
             C_CALL5: begin
 
-              accu <= VAL_UNIT;
-              sp += 4;
+              accu_d = VAL_UNIT;
+              sp_d = sp + 4;
             end
 
             C_CALLN: begin
 
-              accu <= VAL_UNIT;
-              sp += imm;
+              accu_d = VAL_UNIT;
+              sp_d = sp + imm;
             end
 
             // ATOM n, ATOM0 and the PUSH forms: an empty block of tag n.  The runtime's Atom(n) is one shared static block; here it is a
@@ -2550,7 +2745,7 @@ module ocaml4142_vm_rtl #(
               logic [31:0] old_sp;
               old_sp = sp;
               if (opcode == PUSHATOM0 || opcode == PUSHATOM) begin
-                sp <= sp - 1;
+                sp_d = sp - 1;
                 stack_write(old_sp - 1, accu);
               end
               alloc_wosize <= '0;
@@ -2560,7 +2755,7 @@ module ocaml4142_vm_rtl #(
               alloc_use_accu <= 1'b0;
               alloc_push_result <= 1'b0;
               alloc_then_return <= 1'b0;
-              state <= S_ALLOC_HDR;
+              state_d = S_ALLOC_HDR;
             end
 
             // CLOSURE nvars,ofs and CLOSUREREC 1,nvars,ofs: a closure block
@@ -2574,7 +2769,7 @@ module ocaml4142_vm_rtl #(
               alloc_use_accu <= nvars != 0;
               alloc_push_result <= 1'b0;
               alloc_then_return <= 1'b0;
-              state <= S_ALLOC_HDR;
+              state_d = S_ALLOC_HDR;
             end
 
             // CLOSUREREC f, v, offsets: f closures in one block (see
@@ -2588,37 +2783,37 @@ module ocaml4142_vm_rtl #(
               alloc_use_accu <= nvars != 0;
               alloc_push_result <= 1'b1;
               alloc_then_return <= 1'b0;
-              state <= S_ALLOC_HDR;
+              state_d = S_ALLOC_HDR;
             end
 
             // OFFSETCLOSURE n: accu = env + n words -- a sibling in a CLOSUREREC block
-            OFFSETCLOSURE0:  accu <= env;
-            OFFSETCLOSURE3:  accu <= env + 12;
-            OFFSETCLOSUREM3: accu <= env - 12;
-            OFFSETCLOSURE:   accu <= env + (Sext32(imm) << 2);   // a sibling before this closure has a negative offset
+            OFFSETCLOSURE0:  accu_d = env;
+            OFFSETCLOSURE3:  accu_d = env + 12;
+            OFFSETCLOSUREM3: accu_d = env - 12;
+            OFFSETCLOSURE:   accu_d = env + (Sext32(imm) << 2);   // a sibling before this closure has a negative offset
 
             PUSHOFFSETCLOSURE0: begin
               logic [31:0] old_sp;
               old_sp = sp;
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(old_sp-1, accu);
-              accu <= env;
+              accu_d = env;
             end
 
             PUSHOFFSETCLOSURE3: begin
               logic [31:0] old_sp;
               old_sp = sp;
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(old_sp-1, accu);
-              accu <= env + 12;
+              accu_d = env + 12;
             end
 
             PUSHOFFSETCLOSUREM3: begin
               logic [31:0] old_sp;
               old_sp = sp;
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(old_sp-1, accu);
-              accu <= env - 12;
+              accu_d = env - 12;
             end
 
             PUSHGETGLOBAL:
@@ -2628,9 +2823,9 @@ module ocaml4142_vm_rtl #(
             end else begin
               logic [31:0] old_sp;
               old_sp = sp;
-              sp <= sp - 1;
+              sp_d = sp - 1;
               stack_write(old_sp - 1, accu);  // push accu, then load the global
-              accu <= gm_rd_a;
+              accu_d = gm_rd_a;
             end
 
             // accu = Field(global[imm], imm2); the PUSH form pushes accu first
@@ -2641,10 +2836,10 @@ module ocaml4142_vm_rtl #(
             end else begin
               if (opcode == PUSHGETGLOBALFIELD) begin
                 stack_write(sp - 1, accu);
-                sp <= sp - 1;
+                sp_d = sp - 1;
               end
               temp_heap_addr <= Heap_index_of_ptr(gm_rd_a) + 1 + imm2;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_GETFIELD_DONE;
             end
 
@@ -2660,7 +2855,7 @@ module ocaml4142_vm_rtl #(
               trap_valid <= 1'b1;
               trap_prim  <= 8'hFF;
               trap_arg0  <= Val_int(opcode);
-              state      <= S_TRAP_WAIT;
+              state_d      = S_TRAP_WAIT;
             end
           endcase
         end
@@ -2673,13 +2868,13 @@ module ocaml4142_vm_rtl #(
         S_GC_START: begin
           ver_seen <= 1'b0;
           if (DEBUG_TRACE) begin begin if (DEBUG_LETTERS) begin putc_valid <= 1'b1; putc_char <= "G"; end dbg_gc_active <= 1'b1; end end
-          to_lo <= (from_lo == heap_lo) ? heap_lo + gc_semi : heap_lo;
-          gc_free <= (from_lo == heap_lo) ? heap_lo + gc_semi : heap_lo;
-          gc_scan <= (from_lo == heap_lo) ? heap_lo + gc_semi : heap_lo;
-          gc_phase <= GC_ACCU;
-          gc_i <= {1'b0, sp};
+          to_lo_d = (from_lo == heap_lo) ? heap_lo + gc_semi : heap_lo;
+          gc_free_d = (from_lo == heap_lo) ? heap_lo + gc_semi : heap_lo;
+          gc_scan_d = (from_lo == heap_lo) ? heap_lo + gc_semi : heap_lo;
+          gc_phase_d = GC_ACCU;
+          gc_i_d = {1'b0, sp};
           gc_infix_off <= 0;
-          state <= S_GC_ROOT;
+          state_d = S_GC_ROOT;
         end
 
         S_GC_ROOT:
@@ -2687,34 +2882,34 @@ module ocaml4142_vm_rtl #(
           GC_ACCU, GC_ENV: begin
             gc_val <= (gc_phase == GC_ACCU) ? accu : env;
             gc_return_to_scan <= 1'b0;
-            if (gc_points_to_from((gc_phase == GC_ACCU) ? accu : env)) state <= S_GC_FWD;
-            else gc_phase <= gc_phase + 1;
+            if (gc_points_to_from((gc_phase == GC_ACCU) ? accu : env)) state_d = S_GC_FWD;
+            else gc_phase_d = gc_phase + 1;
           end
           GC_STACK:  // the live stack: sp up to (not including) the top slot
           if (gc_i >= (1 << STACK_AW) - 1) begin
-            gc_i <= 0;
-            gc_phase <= GC_GLOBALS;
+            gc_i_d = 0;
+            gc_phase_d = GC_GLOBALS;
           end else if (!rd_phase) begin
             stack_read_a(gc_i[STACK_AW-1:0]);
             hold_for_read();
           end else begin
             gc_val <= st_rd_a;
             gc_return_to_scan <= 1'b0;
-            if (gc_points_to_from(st_rd_a)) state <= S_GC_FWD;
-            else gc_i <= gc_i + 1;
+            if (gc_points_to_from(st_rd_a)) state_d = S_GC_FWD;
+            else gc_i_d = gc_i + 1;
           end
           GC_GLOBALS:
-          if (gc_i >= (1 << GLOBALS_AW)) gc_phase <= GC_SCAN;
+          if (gc_i >= (1 << GLOBALS_AW)) gc_phase_d = GC_SCAN;
           else if (!rd_phase) begin
             globals_read_a(gc_i[GLOBALS_AW-1:0]);
             hold_for_read();
           end else begin
             gc_val <= gm_rd_a;
             gc_return_to_scan <= 1'b0;
-            if (gc_points_to_from(gm_rd_a)) state <= S_GC_FWD;
-            else gc_i <= gc_i + 1;
+            if (gc_points_to_from(gm_rd_a)) state_d = S_GC_FWD;
+            else gc_i_d = gc_i + 1;
           end
-          default: state <= S_GC_SCAN;
+          default: state_d = S_GC_SCAN;
         endcase
 
         S_GC_ROOT_WB: begin  // store the forwarded root
@@ -2723,14 +2918,14 @@ module ocaml4142_vm_rtl #(
           end
           gc_infix_off <= 0;
           case (gc_phase)
-            GC_ACCU: accu <= gc_new;
-            GC_ENV: env <= gc_new;
+            GC_ACCU: accu_d = gc_new;
+            GC_ENV: env_d = gc_new;
             GC_STACK: stack_write(gc_i[STACK_AW-1:0], gc_new);
             default: globals_write(gc_i[GLOBALS_AW-1:0], gc_new);
           endcase
-          if (gc_phase == GC_ACCU || gc_phase == GC_ENV) gc_phase <= gc_phase + 1;
-          else gc_i <= gc_i + 1;
-          state <= S_GC_ROOT;
+          if (gc_phase == GC_ACCU || gc_phase == GC_ENV) gc_phase_d = gc_phase + 1;
+          else gc_i_d = gc_i + 1;
+          state_d = S_GC_ROOT;
         end
 
         // Forward gc_val: its new address in gc_new, copying the block to
@@ -2740,6 +2935,10 @@ module ocaml4142_vm_rtl #(
           heap_read_a(gc_val[HEAP_AW+1:2]);      // header
           heap_read_b(gc_val[HEAP_AW+1:2] + 1);  // field 0: the forward pointer, if copied
           hold_for_read();
+        end else if (hm_rd_a[VALUEW-1]) begin
+          // an empty block copied before: its header is its new address (see S_GC_MARK)
+          gc_new <= {1'b0, hm_rd_a[VALUEW-2:0]};
+          state_d  = gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
         end else if (hm_rd_a[7:0] == INFIX_TAG) begin
           // inside a CLOSUREREC block: forward the block, keep the offset
           gc_val <= gc_val - {hm_rd_a[31:16], 2'b00};
@@ -2749,7 +2948,7 @@ module ocaml4142_vm_rtl #(
             begin if (DEBUG_LETTERS) begin putc_valid <= 1'b1; putc_char <= "F"; end dbg_err <= 1'b1; end            // a forwarding pointer that does not point into to-space
           end
           gc_new <= hm_rd_b + {gc_infix_off, 2'b00};
-          state <= gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
+          state_d = gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
         end else begin
           heap_write(gc_free, hm_rd_a);
           gc_obj <= gc_val[HEAP_AW+1:2];
@@ -2760,7 +2959,7 @@ module ocaml4142_vm_rtl #(
           gc_rd <= 0;
           gc_wr <= 0;
           gc_copy_valid <= 1'b0;
-          state <= S_GC_COPY;
+          state_d = S_GC_COPY;
         end
 
         // One word per cycle: port B reads from-space field gc_rd while port
@@ -2777,8 +2976,8 @@ module ocaml4142_vm_rtl #(
           end else gc_copy_valid <= 1'b0;
           if (gc_wr + gc_copy_valid == gc_size && gc_rd == gc_size) begin
             gc_mark_second <= 1'b0;
-            if (DEBUG_TRACE) begin chk_f <= 0; state <= S_GC_VERIFY; end
-            else state <= S_GC_MARK;
+            if (DEBUG_TRACE) begin chk_f <= 0; state_d = S_GC_VERIFY; end
+            else state_d = S_GC_MARK;
           end
         end
 
@@ -2786,49 +2985,50 @@ module ocaml4142_vm_rtl #(
         S_GC_MARK:
         if (!gc_mark_second) begin
           if (gc_size == 0) begin
-            // nowhere for a forward pointer, and a header marked forwarded would send a second reference to the next header
-            // word as if it were one: an empty block is copied every time it is reached, and left unmarked
-            gc_free <= gc_free + 1;
-            state <= gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
+            // no field 0 for a forward pointer: it replaces the header, with the top bit, which no header has, set.  (Copied
+            // again for every reference, empty blocks could outgrow to-space, and one block became several.)
+            heap_write(gc_obj, {1'b1, {(VALUEW-3-HEAP_AW){1'b0}}, gc_new_idx[HEAP_AW-1:0], 2'b00});
+            gc_free_d = gc_free + 1;
+            state_d = gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
           end else begin
             heap_write(gc_obj, {gc_hdr[31:16], GC_FORWARDED, gc_hdr[7:0]});
             gc_mark_second <= 1'b1;
           end
         end else begin
           heap_write(gc_obj + 1, Ptr_of_heap_index(gc_new_idx));  // the block's new address
-          gc_free <= gc_free + 1 + gc_size;
-          state <= gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
+          gc_free_d = gc_free + 1 + gc_size;
+          state_d = gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
         end
 
         // Cheney scan: every block copied to to-space has its fields forwarded.
         S_GC_SCAN:
         if (gc_scan == gc_free) begin
-          if (DEBUG_TRACE) begin chk_ph <= 0; chk_idx <= to_lo; chk_f <= 0; chk_seen <= 0; state <= S_GC_CHECK; end
-          else state <= S_GC_DONE;
+          if (DEBUG_TRACE) begin chk_ph <= 0; chk_idx <= to_lo; chk_f <= 0; chk_seen <= 0; state_d = S_GC_CHECK; end
+          else state_d = S_GC_DONE;
         end
         else if (!rd_phase) begin
           heap_read_a(gc_scan);
           hold_for_read();
         end else if (hm_rd_a[7:0] >= NO_SCAN_TAG || hm_rd_a[31:16] == 0) begin
-          gc_scan <= gc_scan + 1 + hm_rd_a[31:16];
+          gc_scan_d = gc_scan + 1 + hm_rd_a[31:16];
         end else begin
-          gc_scan_size <= hm_rd_a[31:16];
-          gc_j <= 0;
-          state <= S_GC_SCAN_FIELD;
+          gc_scan_size_d = hm_rd_a[31:16];
+          gc_j_d = 0;
+          state_d = S_GC_SCAN_FIELD;
         end
 
         S_GC_SCAN_FIELD:
         if (gc_j == gc_scan_size) begin
-          gc_scan <= gc_scan + 1 + gc_scan_size;
-          state <= S_GC_SCAN;
+          gc_scan_d = gc_scan + 1 + gc_scan_size;
+          state_d = S_GC_SCAN;
         end else if (!rd_phase) begin
           heap_read_a(gc_scan + 1 + gc_j);
           hold_for_read();
         end else if (gc_points_to_from(hm_rd_a)) begin
           gc_val <= hm_rd_a;
           gc_return_to_scan <= 1'b1;
-          state <= S_GC_FWD;
-        end else gc_j <= gc_j + 1;
+          state_d = S_GC_FWD;
+        end else gc_j_d = gc_j + 1;
 
         S_GC_SCAN_WB: begin
           if (DEBUG_TRACE && !gc_new[0] && (gc_new[HEAP_AW+1:2] < to_lo || gc_new[HEAP_AW+1:2] > gc_free)) begin
@@ -2836,8 +3036,8 @@ module ocaml4142_vm_rtl #(
           end
           gc_infix_off <= 0;
           heap_write(gc_scan + 1 + gc_j, gc_new);
-          gc_j <= gc_j + 1;
-          state <= S_GC_SCAN_FIELD;
+          gc_j_d = gc_j + 1;
+          state_d = S_GC_SCAN_FIELD;
         end
 
         // After the copy, before the spaces swap: no root and no field of a live block may still point into the old
@@ -2845,7 +3045,7 @@ module ocaml4142_vm_rtl #(
         // field, s a stack word, g a global.  (The simulator's gc_check_to_space, in a form that synthesizes.)
         // The copy just made, word for word against its original (both still in place): the header and the fields
         S_GC_VERIFY:
-        if (chk_f > gc_size) begin gc_mark_second <= 1'b0; state <= S_GC_MARK; end
+        if (chk_f > gc_size) begin gc_mark_second <= 1'b0; state_d = S_GC_MARK; end
         else if (!rd_phase) begin
           heap_read_a(gc_new_idx + HEAP_AW'(chk_f));
           heap_read_b(gc_obj + HEAP_AW'(chk_f));
@@ -2891,7 +3091,7 @@ module ocaml4142_vm_rtl #(
             if (gc_points_to_from(gm_rd_a) && !chk_seen[4]) begin putc_valid <= 1'b1; putc_char <= "g"; chk_seen[4] <= 1'b1; end
             chk_i <= chk_i + 1;
           end
-          default: state <= S_GC_DONE;
+          default: state_d = S_GC_DONE;
         endcase
 
         S_GC_DONE: begin
@@ -2899,17 +3099,17 @@ module ocaml4142_vm_rtl #(
 `ifndef SYNTHESIS
           gc_check_to_space();
 `endif
-          from_lo <= to_lo;
-          hp <= gc_free;
-          hp_limit <= to_lo + gc_semi;
+          from_lo_d = to_lo;
+          hp_d = gc_free;
+          hp_limit_d = to_lo + gc_semi;
           gc_count <= gc_count + 1;
           if (gc_free + gc_need > to_lo + gc_semi) begin
             `ifndef SYNTHESIS
             $display("GC: out of memory (%0d words live, %0d needed, semi-space %0d)",
                      gc_free - to_lo, gc_need, gc_semi);
             `endif
-            state <= S_OUT_OF_MEMORY;
-          end else state <= S_EXEC;  // run the allocating instruction again
+            state_d = S_OUT_OF_MEMORY;
+          end else state_d = S_EXEC;  // run the allocating instruction again
         end
 
         // caml_obj_dup: a new block with the source's header and fields,
@@ -2920,20 +3120,20 @@ module ocaml4142_vm_rtl #(
           hold_for_read();
         end else if ({1'b0, hp} + hm_rd_a[31:16] + 1 > hp_limit) begin
           gc_need <= hm_rd_a[31:16] + 1;  // collect, then C_CALL1 runs again
-          state <= S_GC_START;
+          state_d = S_GC_START;
         end else begin
           heap_write(hp, hm_rd_a);  // same size and tag
           alloc_base <= hp;
           alloc_wosize <= hm_rd_a[31:16];
           alloc_i <= 0;
-          state <= S_DUP_FIELD;
+          state_d = S_DUP_FIELD;
         end
 
         S_DUP_FIELD:
         if (alloc_i == alloc_wosize) begin
-          hp <= alloc_base + 1 + alloc_wosize;
-          accu <= Ptr_of_heap_index(alloc_base);
-          state <= S_DONE;
+          hp_d = alloc_base + 1 + alloc_wosize;
+          accu_d = Ptr_of_heap_index(alloc_base);
+          state_d = S_DONE;
         end else if (!rd_phase) begin
           heap_read_a(temp_heap_addr + 1 + alloc_i);
           hold_for_read();
@@ -2950,13 +3150,13 @@ module ocaml4142_vm_rtl #(
           hold_for_read();
         end else begin
           restart_n <= hm_rd_a[31:16] - 3;
-          sp <= sp - (hm_rd_a[31:16] - 3);
+          sp_d = sp - (hm_rd_a[31:16] - 3);
           alloc_i <= 0;
-          state <= S_RESTART_ARG;
+          state_d = S_RESTART_ARG;
         end
 
         S_RESTART_ARG:
-        if (alloc_i == restart_n) state <= S_RESTART_ENV;
+        if (alloc_i == restart_n) state_d = S_RESTART_ENV;
         else if (!rd_phase) begin
           heap_read_a(Heap_index_of_ptr(env) + 1 + 3 + alloc_i);
           hold_for_read();
@@ -2970,9 +3170,9 @@ module ocaml4142_vm_rtl #(
           heap_read_a(Heap_index_of_ptr(env) + 1 + 2);
           hold_for_read();
         end else begin
-          env <= hm_rd_a;
-          extra_args <= extra_args + restart_n;
-          state <= S_DONE;
+          env_d = hm_rd_a;
+          extra_args_d = extra_args + restart_n;
+          state_d = S_DONE;
         end
 
         S_SWITCH_TAG:
@@ -2981,20 +3181,20 @@ module ocaml4142_vm_rtl #(
           hold_for_read();
         end else begin
           temp_index <= imm[15:0] + hm_rd_a[7:0];
-          pc <= pc + imm[15:0] + hm_rd_a[7:0];
-          state <= S_SWITCH_JUMP;
+          pc_d = pc + imm[15:0] + hm_rd_a[7:0];
+          state_d = S_SWITCH_JUMP;
         end
 
         S_SWITCH_JUMP:  // code_rdata is the table entry at pc
         if (!code_valid) ;  // wait for the fetch unit
         else begin
-          pc <= pc - temp_index + $signed(code_rdata);
-          state <= S_DONE;
+          pc_d = pc - temp_index + $signed(code_rdata);
+          state_d = S_DONE;
         end
 
         S_VECTLENGTH_CALC: begin  // temp_heap_val holds the block's header
-          accu  <= Val_long(Wosize_hd(temp_heap_val));
-          state <= S_DONE;
+          accu_d  = Val_long(Wosize_hd(temp_heap_val));
+          state_d = S_DONE;
         end
 
         S_ALLOC_HDR: begin
@@ -3004,7 +3204,7 @@ module ocaml4142_vm_rtl #(
           alloc_fn_i <= 0;
           alloc_phase <= 1;  // field 0 is function 0's code
           alloc_push_i <= 0;
-          state <= S_ALLOC_FIELD;
+          state_d = S_ALLOC_FIELD;
         end
 
         S_ALLOC_FIELD: begin
@@ -3026,12 +3226,12 @@ module ocaml4142_vm_rtl #(
           else
             prefix_field = (alloc_i == 0) ? Make_codeptr(alloc_code) : (alloc_i == 1) ? CLOSINFO : env;
           rec_code_field = alloc_nfuncs != 0 && alloc_i < alloc_prefix && alloc_phase == 1;
-          if (alloc_i == alloc_wosize) state <= S_ALLOC_DONE;
+          if (alloc_i == alloc_wosize) state_d = S_ALLOC_DONE;
           else if (field_from_stack && !rd_phase) begin
             stack_read_a(sp + stack_item);
             hold_for_read();
           end else if (rec_code_field && (!rd_phase || !code_valid)) begin
-            pc <= alloc_table + alloc_fn_i;  // the offset, once the fetch unit has it
+            pc_d = alloc_table + alloc_fn_i;  // the offset, once the fetch unit has it
             hold_for_read();
           end else begin
             heap_write(alloc_base + 1 + alloc_i,
@@ -3045,36 +3245,36 @@ module ocaml4142_vm_rtl #(
         S_ALLOC_DONE: begin
           logic [STACK_AW-1:0] sp_after;  // the stacked fields popped
           sp_after = sp + (alloc_wosize - alloc_prefix - alloc_use_accu);
-          hp <= alloc_base + 1 + alloc_wosize;
-          accu <= Ptr_of_heap_index(alloc_base);
-          sp <= sp_after;
-          if (alloc_nfuncs != 0) pc <= alloc_table + alloc_nfuncs;  // past the offset table
-          if (alloc_push_result) state <= S_ALLOC_PUSH;
+          hp_d = alloc_base + 1 + alloc_wosize;
+          accu_d = Ptr_of_heap_index(alloc_base);
+          sp_d = sp_after;
+          if (alloc_nfuncs != 0) pc_d = alloc_table + alloc_nfuncs;  // past the offset table
+          if (alloc_push_result) state_d = S_ALLOC_PUSH;
           else if (alloc_then_return) begin  // GRAB: return the closure through the frame
             imm <= 0;
             op_cycle_count <= 0;
-            state <= S_RETURN_READ_FRAME;
-          end else state <= S_DONE;
+            state_d = S_RETURN_READ_FRAME;
+          end else state_d = S_DONE;
         end
 
         // CLOSUREREC pushes the block, then each further function's infix
         // pointer (block + 3i words), one stack write a cycle.
         S_ALLOC_PUSH:
-        if (alloc_push_i == alloc_nfuncs) state <= S_DONE;
+        if (alloc_push_i == alloc_nfuncs) state_d = S_DONE;
         else begin
           stack_write(sp - 1, Ptr_of_heap_index(alloc_base + 3 * alloc_push_i));
-          sp <= sp - 1;
+          sp_d = sp - 1;
           alloc_push_i <= alloc_push_i + 1;
         end
 
         S_MUL_MUL: begin
           mul_p <= mul_a * mul_b;
-          state <= S_MUL_DONE;
+          state_d = S_MUL_DONE;
         end
 
         S_MUL_DONE: begin
-          accu  <= Val_int(mul_p[VALUEW-2:0]);
-          state <= S_DONE;
+          accu_d  = Val_int(mul_p[VALUEW-2:0]);
+          state_d = S_DONE;
         end
 
         S_DIV_ITER: begin
@@ -3092,8 +3292,8 @@ module ocaml4142_vm_rtl #(
             divide_by_zero = (div_dsr == 0);
             quotient = div_quo_negative ? -div_quo : div_quo;
             remainder = div_rem_negative ? -div_rem : div_rem;
-            accu  <= Val_int(divide_by_zero ? 32'd0 : div_want_mod ? remainder : quotient);
-            state <= S_DONE;
+            accu_d  = Val_int(divide_by_zero ? 32'd0 : div_want_mod ? remainder : quotient);
+            state_d = S_DONE;
           end
         end
 
@@ -3104,7 +3304,7 @@ module ocaml4142_vm_rtl #(
         end else begin
           str_words <= hm_rd_a[31:16];
           temp_heap_addr <= temp_heap_addr + hm_rd_a[31:16];  // the last word
-          state <= S_STRLEN_LAST;
+          state_d = S_STRLEN_LAST;
         end
 
         S_STRLEN_LAST:
@@ -3113,8 +3313,8 @@ module ocaml4142_vm_rtl #(
           hold_for_read();
         end else begin
           // length = 4 * wosize - 1 - padding, the padding in the last byte
-          accu  <= Val_int({str_words, 2'b00} - 1 - hm_rd_a[31:24]);
-          state <= S_DONE;
+          accu_d  = Val_int({str_words, 2'b00} - 1 - hm_rd_a[31:24]);
+          state_d = S_DONE;
         end
 
         // A byte store: read the word, write it back with one byte replaced.
@@ -3127,16 +3327,16 @@ module ocaml4142_vm_rtl #(
           word = hm_rd_a;
           word[8*str_byte+:8] = byte_value;
           heap_write(temp_heap_addr, word);
-          state <= S_DONE;
+          state_d = S_DONE;
         end
 
         // caml_create_bytes: the header is written; now the zero fields, the
         // last carrying the padding count in its top byte, as OCaml's strings.
         S_CREATE_BYTES:
         if (alloc_i == alloc_wosize) begin
-          hp <= alloc_base + 1 + alloc_wosize;
-          accu <= Ptr_of_heap_index(alloc_base);
-          state <= S_DONE;
+          hp_d = alloc_base + 1 + alloc_wosize;
+          accu_d = Ptr_of_heap_index(alloc_base);
+          state_d = S_DONE;
         end else begin
           heap_write(alloc_base + 1 + alloc_i,
                      (alloc_i == alloc_wosize - 1) ? {8'(4 * alloc_wosize - 1 - temp_index), 24'd0} : '0);
@@ -3146,9 +3346,9 @@ module ocaml4142_vm_rtl #(
         // caml_make_vect: the header is written; now the fields, each the initial value
         S_MAKEVECT:
         if (alloc_i == alloc_wosize) begin
-          hp <= alloc_base + 1 + alloc_wosize;
-          accu <= Ptr_of_heap_index(alloc_base);
-          state <= S_DONE;
+          hp_d = alloc_base + 1 + alloc_wosize;
+          accu_d = Ptr_of_heap_index(alloc_base);
+          state_d = S_DONE;
         end else begin
           heap_write(alloc_base + 1 + alloc_i, vec_init);
           alloc_i <= alloc_i + 1;
@@ -3162,25 +3362,25 @@ module ocaml4142_vm_rtl #(
           heap_read_b(str2_addr);
           hold_for_read();
         end else if (hm_rd_a[31:16] != hm_rd_b[31:16]) begin
-          accu <= streq_negate ? VAL_TRUE : VAL_FALSE;
-          state <= S_DONE;
+          accu_d = streq_negate ? VAL_TRUE : VAL_FALSE;
+          state_d = S_DONE;
         end else begin
           alloc_wosize <= hm_rd_a[31:16];
           alloc_i <= 0;
-          state <= S_STREQ_WORD;
+          state_d = S_STREQ_WORD;
         end
 
         S_STREQ_WORD:
         if (alloc_i == alloc_wosize) begin
-          accu <= streq_negate ? VAL_FALSE : VAL_TRUE;
-          state <= S_DONE;
+          accu_d = streq_negate ? VAL_FALSE : VAL_TRUE;
+          state_d = S_DONE;
         end else if (!rd_phase) begin
           heap_read_a(temp_heap_addr + 1 + alloc_i);
           heap_read_b(str2_addr + 1 + alloc_i);
           hold_for_read();
         end else if (hm_rd_a != hm_rd_b) begin
-          accu <= streq_negate ? VAL_TRUE : VAL_FALSE;
-          state <= S_DONE;
+          accu_d = streq_negate ? VAL_TRUE : VAL_FALSE;
+          state_d = S_DONE;
         end else alloc_i <= alloc_i + 1;
 
         S_STRGET_READ:
@@ -3188,8 +3388,8 @@ module ocaml4142_vm_rtl #(
           heap_read_a(temp_heap_addr);
           hold_for_read();
         end else begin
-          accu  <= Val_int(hm_rd_a[8*str_byte+:8]);
-          state <= S_DONE;
+          accu_d  = Val_int(hm_rd_a[8*str_byte+:8]);
+          state_d = S_DONE;
         end
 
         // ---- floating point ------------------------------------------
@@ -3206,12 +3406,12 @@ module ocaml4142_vm_rtl #(
           heap_read_a(temp_heap_addr);
           hold_for_read();
         end else if (hm_rd_a[7:0] == DOUBLE_TAG) begin
-          sp <= sp + 1;
+          sp_d = sp + 1;
           fp_begin(cmp_fp_op, 1'b0, 1'b0, 1'b0, cmp_negate);
         end else begin
-          accu <= (cmp_negate ^ (accu == st_rd_a)) ? VAL_TRUE : VAL_FALSE;
-          sp    <= sp + 1;
-          state <= S_DONE;
+          accu_d = (cmp_negate ^ (accu == st_rd_a)) ? VAL_TRUE : VAL_FALSE;
+          sp_d    = sp + 1;
+          state_d = S_DONE;
         end
 
         S_FP_READ_A:
@@ -3222,7 +3422,7 @@ module ocaml4142_vm_rtl #(
         end else begin
           fp_lo <= hm_rd_a;
           fp_hi <= hm_rd_b;
-          state <= S_FP_SEND_A;
+          state_d = S_FP_SEND_A;
         end
 
         S_FP_READ_B:
@@ -3233,7 +3433,7 @@ module ocaml4142_vm_rtl #(
         end else begin
           fp_lo <= hm_rd_a;
           fp_hi <= hm_rd_b;
-          state <= S_FP_SEND_B;
+          state_d = S_FP_SEND_B;
         end
 
         S_FP_SEND_A:
@@ -3248,7 +3448,7 @@ module ocaml4142_vm_rtl #(
           trap_arg1  <= fp_from_int ? {VALUEW{accu[VALUEW-1]}} : fp_hi;
         end else if (trap_ready) begin
           trap_valid <= 1'b0;
-          state      <= fp_unary ? S_FP_EXEC : S_FP_READ_B;
+          state_d      = fp_unary ? S_FP_EXEC : S_FP_READ_B;
         end
 
         S_FP_SEND_B:
@@ -3259,7 +3459,7 @@ module ocaml4142_vm_rtl #(
           trap_arg1  <= fp_hi;
         end else if (trap_ready) begin
           trap_valid <= 1'b0;
-          state      <= S_FP_EXEC;
+          state_d      = S_FP_EXEC;
         end
 
         S_FP_EXEC:
@@ -3272,15 +3472,15 @@ module ocaml4142_vm_rtl #(
           trap_valid <= 1'b0;
           if (fp_boxes) begin
             fp_lo <= trap_result;
-            state <= S_FP_HI;
+            state_d = S_FP_HI;
           end else if (fp_op == FP_TO_INT) begin
-            accu  <= Val_int(trap_result);
-            state <= S_DONE;
+            accu_d  = Val_int(trap_result);
+            state_d = S_DONE;
           end else begin
             // a comparison: the peripheral answers with the bit, and
             // caml_neq_float is caml_eq_float the other way about
-            accu  <= (trap_result[0] ^ fp_negate) ? VAL_TRUE : VAL_FALSE;
-            state <= S_DONE;
+            accu_d  = (trap_result[0] ^ fp_negate) ? VAL_TRUE : VAL_FALSE;
+            state_d = S_DONE;
           end
         end
 
@@ -3294,7 +3494,7 @@ module ocaml4142_vm_rtl #(
           trap_valid <= 1'b0;
           fp_hi      <= trap_result;
           alloc_i    <= 0;
-          state      <= S_FP_BOX;
+          state_d      = S_FP_BOX;
         end
 
         // The box: a header saying two words of no-scan data, then the
@@ -3306,18 +3506,18 @@ module ocaml4142_vm_rtl #(
           16'd1: begin heap_write(hp + 1, fp_lo);                      alloc_i <= 2; end
           16'd2: begin heap_write(hp + 2, fp_hi);                      alloc_i <= 3; end
           default: begin
-            accu    <= Ptr_of_heap_index(hp);
-            hp      <= hp + 3;
+            accu_d    = Ptr_of_heap_index(hp);
+            hp_d      = hp + 3;
             alloc_i <= 0;
-            state   <= S_DONE;
+            state_d   = S_DONE;
           end
         endcase
 
         S_IO_WAIT:
         if (trap_ready) begin
           trap_valid <= 1'b0;
-          accu <= (trap_prim == TRAP_IO_READ) ? Val_int(trap_result) : VAL_UNIT;
-          state <= S_DONE;
+          accu_d = (trap_prim == TRAP_IO_READ) ? Val_int(trap_result) : VAL_UNIT;
+          state_d = S_DONE;
         end
 
         S_TRAP_WAIT: begin
@@ -3326,8 +3526,8 @@ module ocaml4142_vm_rtl #(
 `endif
 
           if (trap_ready) begin
-            accu  <= trap_result;
-            state <= S_DONE;
+            accu_d  = trap_result;
+            state_d = S_DONE;
           end
         end
 
@@ -3350,8 +3550,8 @@ module ocaml4142_vm_rtl #(
           stack_read_a(temp_stack_addr);
           hold_for_read();
         end else begin
-          accu  <= st_rd_a;
-          state <= next_state_after_mem;
+          accu_d  = st_rd_a;
+          state_d = next_state_after_mem;
         end
 
         S_HEAP_READ:
@@ -3360,7 +3560,7 @@ module ocaml4142_vm_rtl #(
           hold_for_read();
         end else begin
           temp_heap_val <= hm_rd_a;
-          state <= next_state_after_mem;
+          state_d = next_state_after_mem;
         end
 
         // PUSHTRAP: a four-word trap frame -- the handler's address, the
@@ -3382,9 +3582,9 @@ module ocaml4142_vm_rtl #(
             end
             3: begin
               stack_write(sp - 1, Val_int(extra_args));
-              sp     <= sp - 4;
-              trapsp <= sp - 4;
-              state  <= S_DONE;
+              sp_d     = sp - 4;
+              trapsp_d = sp - 4;
+              state_d  = S_DONE;
             end
           endcase
         end
@@ -3395,9 +3595,9 @@ module ocaml4142_vm_rtl #(
           stack_read_a(sp + 1);  // the trap stack this frame saved
           hold_for_read();
         end else begin
-          trapsp <= st_rd_a[STACK_AW:1];
-          sp     <= sp + 4;
-          state  <= S_DONE;
+          trapsp_d = st_rd_a[STACK_AW:1];
+          sp_d     = sp + 4;
+          state_d  = S_DONE;
         end
 
         // RAISE: the stack goes back to the innermost trap frame and the
@@ -3410,10 +3610,10 @@ module ocaml4142_vm_rtl #(
           stack_read_b(trapsp + 1);  // the trap stack below this frame
           hold_for_read();
         end else begin
-          pc             <= Codeptr_val(st_rd_a);
-          trapsp         <= st_rd_b[STACK_AW:1];
+          pc_d             = Codeptr_val(st_rd_a);
+          trapsp_d         = st_rd_b[STACK_AW:1];
           temp_stack_addr <= trapsp;
-          state          <= S_RAISE_FRAME;
+          state_d          = S_RAISE_FRAME;
         end
 
         S_RAISE_FRAME:
@@ -3422,10 +3622,10 @@ module ocaml4142_vm_rtl #(
           stack_read_b(temp_stack_addr + 3);  // extra_args
           hold_for_read();
         end else begin
-          env        <= st_rd_a;
-          extra_args <= Int_val(st_rd_b);
-          sp         <= temp_stack_addr + 4;
-          state      <= S_DONE;
+          env_d        = st_rd_a;
+          extra_args_d = Int_val(st_rd_b);
+          sp_d         = temp_stack_addr + 4;
+          state_d      = S_DONE;
         end
 
         // Division by zero raises Division_by_zero, which the global data
@@ -3436,8 +3636,8 @@ module ocaml4142_vm_rtl #(
           globals_read_a(ZERO_DIVIDE_EXN[GLOBALS_AW-1:0]);
           hold_for_read();
         end else begin
-          accu  <= gm_rd_a;
-          state <= S_RAISE_ENTER;
+          accu_d  = gm_rd_a;
+          state_d = S_RAISE_ENTER;
         end
 
         // Too deep to go on: raise Stack_overflow, which unwinds to the
@@ -3451,8 +3651,8 @@ module ocaml4142_vm_rtl #(
           globals_read_a(STACK_OVERFLOW_EXN[GLOBALS_AW-1:0]);
           hold_for_read();
         end else begin
-          accu  <= gm_rd_a;
-          state <= S_RAISE_ENTER;
+          accu_d  = gm_rd_a;
+          state_d = S_RAISE_ENTER;
         end
 
         // Built once, coming out of reset and before the first instruction:
@@ -3462,13 +3662,13 @@ module ocaml4142_vm_rtl #(
           heap_write(hp, Make_header(BOUND_MSG_WORDS, STRING_TAG));
           temp_heap_addr <= hp;        // the string's header, so its pointer
           alloc_i <= 0;
-          state <= S_BOUNDEXN_MSG;
+          state_d = S_BOUNDEXN_MSG;
         end
 
         S_BOUNDEXN_MSG:
         if (alloc_i == BOUND_MSG_WORDS) begin
-          hp <= hp + 1 + BOUND_MSG_WORDS[HEAP_AW-1:0];
-          state <= S_BOUNDEXN_EXN_HDR;
+          hp_d = hp + 1 + BOUND_MSG_WORDS[HEAP_AW-1:0];
+          state_d = S_BOUNDEXN_EXN_HDR;
         end else begin
           heap_write(temp_heap_addr + 1 + HEAP_AW'(alloc_i), bound_msg_word(alloc_i[2:0]));
           alloc_i <= alloc_i + 1;
@@ -3477,7 +3677,7 @@ module ocaml4142_vm_rtl #(
         S_BOUNDEXN_EXN_HDR: begin
           heap_write(hp, Make_header(2, 0));
           temp_field1 <= Ptr_of_heap_index(hp);
-          state <= S_BOUNDEXN_ID;
+          state_d = S_BOUNDEXN_ID;
         end
 
         // field 0 is the exception's identity, which the image's globals
@@ -3488,18 +3688,18 @@ module ocaml4142_vm_rtl #(
           hold_for_read();
         end else begin
           heap_write(Heap_index_of_ptr(temp_field1) + 1, gm_rd_a);
-          state <= S_BOUNDEXN_MSG_FIELD;
+          state_d = S_BOUNDEXN_MSG_FIELD;
         end
 
         S_BOUNDEXN_MSG_FIELD: begin
           heap_write(Heap_index_of_ptr(temp_field1) + 2, Ptr_of_heap_index(temp_heap_addr));
-          hp <= hp + 3;
-          state <= S_BOUNDEXN_STORE;
+          hp_d = hp + 3;
+          state_d = S_BOUNDEXN_STORE;
         end
 
         S_BOUNDEXN_STORE: begin
           globals_write(BOUND_EXN_SLOT[GLOBALS_AW-1:0], temp_field1);
-          state <= S_FETCH;
+          state_d = S_FETCH;
         end
 
         // An index outside its array or string: raise the exception built at
@@ -3509,8 +3709,8 @@ module ocaml4142_vm_rtl #(
           globals_read_a(BOUND_EXN_SLOT[GLOBALS_AW-1:0]);
           hold_for_read();
         end else begin
-          accu  <= gm_rd_a;
-          state <= S_RAISE_ENTER;
+          accu_d  = gm_rd_a;
+          state_d = S_RAISE_ENTER;
         end
 
         // caml_array_get/set: the block's header is in temp_heap_val, so the
@@ -3518,16 +3718,16 @@ module ocaml4142_vm_rtl #(
         // The compare is unsigned, so a negative index -- which Int_val
         // leaves as a very large one -- fails the same test.
         S_ARRBOUND_GET:
-        if (temp_index >= Wosize_hd(temp_heap_val)) state <= S_BOUND_ERROR;
+        if (temp_index >= Wosize_hd(temp_heap_val)) state_d = S_BOUND_ERROR;
         else begin
           temp_heap_addr <= temp_heap_addr + 1 + temp_index[HEAP_AW-1:0];
-          state <= S_HEAP_READ;
+          state_d = S_HEAP_READ;
           next_state_after_mem <= S_GETFIELD_DONE;
         end
 
         S_ARRBOUND_SET:
-        if (temp_index >= Wosize_hd(temp_heap_val)) state <= S_BOUND_ERROR;
-        else state <= S_SETVECTITEM_WRITE;
+        if (temp_index >= Wosize_hd(temp_heap_val)) state_d = S_BOUND_ERROR;
+        else state_d = S_SETVECTITEM_WRITE;
 
         // A string or bytes index needs the length, not the word count: the
         // header gives the words and the last byte the padding, as
@@ -3539,7 +3739,7 @@ module ocaml4142_vm_rtl #(
         end else begin
           str_words <= hm_rd_a[31:16];
           temp_heap_addr <= Heap_index_of_ptr(temp_base_ptr) + hm_rd_a[31:16];
-          state <= S_STRBOUND_LAST;
+          state_d = S_STRBOUND_LAST;
         end
 
         S_STRBOUND_LAST:
@@ -3547,11 +3747,11 @@ module ocaml4142_vm_rtl #(
           heap_read_a(temp_heap_addr);
           hold_for_read();
         end else if (temp_index >= ({str_words, 2'b00} - 1 - hm_rd_a[31:24]))
-          state <= S_BOUND_ERROR;
+          state_d = S_BOUND_ERROR;
         else begin
           temp_heap_addr <= Heap_index_of_ptr(temp_base_ptr) + 1 + temp_index[HEAP_AW+1:2];
           str_byte       <= temp_index[1:0];
-          state          <= bound_next;
+          state_d          = bound_next;
         end
 
         // The collection freed too little to carry on.  This used to raise
@@ -3568,18 +3768,18 @@ module ocaml4142_vm_rtl #(
           globals_read_a(OUT_OF_MEMORY_EXN[GLOBALS_AW-1:0]);
           hold_for_read();
         end else begin
-          accu  <= gm_rd_a;
-          state <= S_RAISE_ENTER;
+          accu_d  = gm_rd_a;
+          state_d = S_RAISE_ENTER;
         end
 
         S_RAISE_ENTER: begin
           if (trapsp == {STACK_AW{1'b1}}) begin
             uncaught_exn <= 1'b1;   // no handler left: stop, as STOP does
             if (DEBUG_TRACE) begin begin if (DEBUG_LETTERS) begin putc_valid <= 1'b1; putc_char <= "H"; end dbg_err <= 1'b1; end end
-            state        <= S_DONE;
+            state_d        = S_DONE;
           end else begin
-            sp    <= trapsp;
-            state <= S_RAISE_READ;
+            sp_d    = trapsp;
+            state_d = S_RAISE_READ;
           end
         end
 
@@ -3588,8 +3788,8 @@ module ocaml4142_vm_rtl #(
           globals_read_a(temp_globals_addr);
           hold_for_read();
         end else begin
-          accu  <= gm_rd_a;
-          state <= next_state_after_mem;
+          accu_d  = gm_rd_a;
+          state_d = next_state_after_mem;
         end
 
 
@@ -3599,8 +3799,8 @@ module ocaml4142_vm_rtl #(
         S_PUSHACC_WRITE: begin
 
           stack_write(sp-1, accu);
-          sp <= sp - 1;
-          state <= S_PUSHACC_READ;
+          sp_d = sp - 1;
+          state_d = S_PUSHACC_READ;
         end
 
         S_PUSHACC_READ:
@@ -3608,8 +3808,8 @@ module ocaml4142_vm_rtl #(
           stack_read_a(temp_stack_addr);
           hold_for_read();
         end else begin
-          accu  <= st_rd_a;
-          state <= S_DONE;
+          accu_d  = st_rd_a;
+          state_d = S_DONE;
         end
 
 
@@ -3617,13 +3817,13 @@ module ocaml4142_vm_rtl #(
 
 
         S_ENVACC_DONE: begin
-          accu  <= temp_heap_val;
-          state <= S_DONE;
+          accu_d  = temp_heap_val;
+          state_d = S_DONE;
         end
 
         S_GETFIELD_DONE: begin
-          accu  <= temp_heap_val;
-          state <= S_DONE;
+          accu_d  = temp_heap_val;
+          state_d = S_DONE;
         end
 
 
@@ -3635,14 +3835,14 @@ module ocaml4142_vm_rtl #(
         S_APPTERM1_WRITE: begin
           stack_write(sp, temp_arg1);
           temp_heap_addr <= Heap_index_of_ptr(accu) + 1;
-          state <= S_HEAP_READ;
+          state_d = S_HEAP_READ;
           next_state_after_mem <= S_APPTERM1_SETPC;
         end
 
         S_APPTERM1_SETPC: begin
-          pc <= Codeptr_val(temp_heap_val);
-          env <= accu;
-          state <= S_DONE;
+          pc_d = Codeptr_val(temp_heap_val);
+          env_d = accu;
+          state_d = S_DONE;
         end
 
 
@@ -3661,9 +3861,9 @@ module ocaml4142_vm_rtl #(
             end
             1: begin
               temp_arg2 <= st_rd_a;
-              sp <= sp + imm - 2;
+              sp_d = sp + imm - 2;
               op_cycle_count <= 0;
-              state <= S_APPTERM2_WRITE_ARGS;
+              state_d = S_APPTERM2_WRITE_ARGS;
             end
           endcase
         end
@@ -3676,18 +3876,18 @@ module ocaml4142_vm_rtl #(
             end
             1: begin
               stack_write(sp+1, temp_arg2);
-              extra_args <= extra_args + 1;
+              extra_args_d = extra_args + 1;
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_APPTERM2_SETPC;
             end
           endcase
         end
 
         S_APPTERM2_SETPC: begin
-          pc <= Codeptr_val(temp_heap_val);
-          env <= accu;
-          state <= S_DONE;
+          pc_d = Codeptr_val(temp_heap_val);
+          env_d = accu;
+          state_d = S_DONE;
         end
 
 
@@ -3710,9 +3910,9 @@ module ocaml4142_vm_rtl #(
             end
             2: begin
               temp_arg3 <= st_rd_a;
-              sp <= sp + imm - 3;
+              sp_d = sp + imm - 3;
               op_cycle_count <= 0;
-              state <= S_APPTERM3_WRITE_ARGS;
+              state_d = S_APPTERM3_WRITE_ARGS;
             end
           endcase
         end
@@ -3729,9 +3929,9 @@ module ocaml4142_vm_rtl #(
             end
             2: begin
               stack_write(sp + 2, temp_arg3);
-              extra_args <= extra_args + 2;
+              extra_args_d = extra_args + 2;
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_APPTERM3_SETPC;
             end
           endcase
@@ -3744,18 +3944,18 @@ module ocaml4142_vm_rtl #(
         end else begin
           stack_write(sp + imm2 - imm + op_cycle_count, st_rd_a);
           if (op_cycle_count == 0) begin
-            sp <= sp + imm2 - imm;
-            extra_args <= extra_args + imm - 1;
+            sp_d = sp + imm2 - imm;
+            extra_args_d = extra_args + imm - 1;
             temp_heap_addr <= Heap_index_of_ptr(accu) + 1;
-            state <= S_HEAP_READ;
+            state_d = S_HEAP_READ;
             next_state_after_mem <= S_APPTERM3_SETPC;  // pc = Code_val(accu), env = accu
           end else op_cycle_count <= op_cycle_count - 1;
         end
 
         S_APPTERM3_SETPC: begin
-          pc <= Codeptr_val(temp_heap_val);
-          env <= accu;
-          state <= S_DONE;
+          pc_d = Codeptr_val(temp_heap_val);
+          env_d = accu;
+          state_d = S_DONE;
         end
 
 
@@ -3774,19 +3974,19 @@ module ocaml4142_vm_rtl #(
             end
             2: begin
               stack_write(sp-0, Val_int(extra_args));
-              sp <= sp - 3;
-              extra_args <= 0;
+              sp_d = sp - 3;
+              extra_args_d = 0;
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_APPLY1_SETPC;
             end
           endcase
         end
 
         S_APPLY1_SETPC: begin
-          pc <= Codeptr_val(temp_heap_val);
-          env <= accu;
-          state <= S_DONE;
+          pc_d = Codeptr_val(temp_heap_val);
+          env_d = accu;
+          state_d = S_DONE;
         end
 
 
@@ -3809,19 +4009,19 @@ module ocaml4142_vm_rtl #(
             end
             3: begin
               stack_write(sp + 1, Val_int(extra_args));
-              sp <= sp - 3;
-              extra_args <= 1;
+              sp_d = sp - 3;
+              extra_args_d = 1;
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_APPLY2_SETPC;
             end
           endcase
         end
 
         S_APPLY2_SETPC: begin
-          pc <= Codeptr_val(temp_heap_val);
-          env <= accu;
-          state <= S_DONE;
+          pc_d = Codeptr_val(temp_heap_val);
+          env_d = accu;
+          state_d = S_DONE;
         end
 
 
@@ -3853,19 +4053,19 @@ module ocaml4142_vm_rtl #(
             end
             4: begin
               stack_write(sp + 2, Val_int(extra_args));
-              sp <= sp - 3;
-              extra_args <= 2;
+              sp_d = sp - 3;
+              extra_args_d = 2;
               temp_heap_addr <= Heap_index_of_ptr(accu) + 1;
-              state <= S_HEAP_READ;
+              state_d = S_HEAP_READ;
               next_state_after_mem <= S_APPLY3_SETPC;
             end
           endcase
         end
 
         S_APPLY3_SETPC: begin
-          pc <= Codeptr_val(temp_heap_val);
-          env <= accu;
-          state <= S_DONE;
+          pc_d = Codeptr_val(temp_heap_val);
+          env_d = accu;
+          state_d = S_DONE;
         end
 
 
@@ -3888,17 +4088,17 @@ module ocaml4142_vm_rtl #(
             end
             2: begin
               temp_extra_args <= Int_val(st_rd_a);
-              sp <= sp + imm + 3;
-              state <= S_RETURN_RESTORE;
+              sp_d = sp + imm + 3;
+              state_d = S_RETURN_RESTORE;
             end
           endcase
         end
 
         S_RETURN_RESTORE: begin
-          pc <= Codeptr_val(temp_return_pc);
-          env <= temp_return_env;
-          extra_args <= temp_extra_args;
-          state <= S_DONE;
+          pc_d = Codeptr_val(temp_return_pc);
+          env_d = temp_return_env;
+          extra_args_d = temp_extra_args;
+          state_d = S_DONE;
         end
 
 
@@ -3918,24 +4118,24 @@ module ocaml4142_vm_rtl #(
             end
             2: begin
               stack_write(sp-1, Val_int(extra_args));
-              sp <= sp - 3;
-              state <= S_DONE;
+              sp_d = sp - 3;
+              state_d = S_DONE;
             end
           endcase
         end
 
 
         S_GETVECTITEM_DONE: begin
-          accu  <= temp_heap_val;  // Array element now in accu
-          state <= S_DONE;
+          accu_d  = temp_heap_val;  // Array element now in accu
+          state_d = S_DONE;
         end
 
         S_SETVECTITEM_WRITE: begin
           // Write to array[index + 1] (skip header)
           heap_write(Heap_index_of_ptr(temp_base_ptr)+temp_index+1, temp_value);
-          sp <= sp + 2;  // Pop index and value
-          accu <= VAL_UNIT;
-          state <= S_DONE;
+          sp_d = sp + 2;  // Pop index and value
+          accu_d = VAL_UNIT;
+          state_d = S_DONE;
         end
 
 
@@ -3959,7 +4159,7 @@ module ocaml4142_vm_rtl #(
             $display("[TRACK] accu=0x43 set by %s at PC=%d", opcode.name(), pc);
           end
 `endif
-          state <= S_FETCH;
+          state_d = S_FETCH;
         end
 
         default: begin
@@ -3974,19 +4174,91 @@ module ocaml4142_vm_rtl #(
     end
 
     // ---- The memory ports: the only accesses to the three memories. ----
-    if (st_we_a) stack_mem[st_addr_a] <= st_wd_a;
-    if (st_re_a) st_rd_a <= stack_mem[st_addr_a];
-    if (st_re_b) st_rd_b <= stack_mem[st_addr_b];
-    if (hm_we_a) heap_mem[hm_addr_a] <= hm_wd_a;
-    if (hm_re_a) hm_rd_a <= heap_mem[hm_addr_a];
-    if (hm_re_b) hm_rd_b <= heap_mem[hm_addr_b];
-    if (gm_we_a) globals_mem[gm_addr_a] <= gm_wd_a;
-    if (gm_re_a) gm_rd_a <= globals_mem[gm_addr_a];
-    if (gm_re_b) gm_rd_b <= globals_mem[gm_addr_b];
+    if (st_we_a) stack_mem[st_addr_a] <= mem_pack(st_wd_a)`MEM_UPSET;
+    if (st_re_a) st_ra_q <= stack_mem[st_addr_a];
+    if (st_re_b) st_rb_q <= stack_mem[st_addr_b];
+    if (hm_we_a) heap_mem[hm_addr_a] <= mem_pack(hm_wd_a)`MEM_UPSET;
+    if (hm_re_a) hm_ra_q <= heap_mem[hm_addr_a];
+    if (hm_re_b) hm_rb_q <= heap_mem[hm_addr_b];
+    if (gm_we_a) globals_mem[gm_addr_a] <= mem_pack(gm_wd_a)`MEM_UPSET;
+    if (gm_re_a) gm_ra_q <= globals_mem[gm_addr_a];
+    if (gm_re_b) gm_rb_q <= globals_mem[gm_addr_b];
 
     // tos follows stack port A's reads of stack[sp], a cycle later.
     st_a_was_tos <= st_re_a && (st_addr_a == sp);
     if (st_a_was_tos) tos_q <= st_rd_a;
+
+    // ---- The protected registers: their only assignments.  One that is beyond repair stays as it is, for all to see. ----
+    if (reset || !ecc_bad) begin
+      pc_q <= pc_d;
+      accu_q <= accu_d;
+      env_q <= env_d;
+      extra_args_q <= extra_args_d;
+      sp_q <= sp_d;
+      trapsp_q <= trapsp_d;
+      hp_q <= hp_d;
+      state_q <= state_d;
+      oo_id_q <= oo_id_d;
+      heap_lo_q <= heap_lo_d;
+      gc_semi_q <= gc_semi_d;
+      from_lo_q <= from_lo_d;
+      to_lo_q <= to_lo_d;
+      hp_limit_q <= hp_limit_d;
+      gc_free_q <= gc_free_d;
+      gc_scan_q <= gc_scan_d;
+      gc_scan_size_q <= gc_scan_size_d;
+      gc_i_q <= gc_i_d;
+      gc_j_q <= gc_j_d;
+      gc_phase_q <= gc_phase_d;
+      if (PROTECT) begin
+        pc_c <= ecc_bits(36'(pc_d));
+        accu_c <= ecc_bits(36'(accu_d));
+        env_c <= ecc_bits(36'(env_d));
+        extra_args_c <= ecc_bits(36'(extra_args_d));
+        sp_c <= ecc_bits(36'(sp_d));
+        trapsp_c <= ecc_bits(36'(trapsp_d));
+        hp_c <= ecc_bits(36'(hp_d));
+        state_c <= ecc_bits(36'(state_d));
+        oo_id_c <= ecc_bits(36'(oo_id_d));
+        heap_lo_c <= ecc_bits(36'(heap_lo_d));
+        gc_semi_c <= ecc_bits(36'(gc_semi_d));
+        from_lo_c <= ecc_bits(36'(from_lo_d));
+        to_lo_c <= ecc_bits(36'(to_lo_d));
+        hp_limit_c <= ecc_bits(36'(hp_limit_d));
+        gc_free_c <= ecc_bits(36'(gc_free_d));
+        gc_scan_c <= ecc_bits(36'(gc_scan_d));
+        gc_scan_size_c <= ecc_bits(36'(gc_scan_size_d));
+        gc_i_c <= ecc_bits(36'(gc_i_d));
+        gc_j_c <= ecc_bits(36'(gc_j_d));
+        gc_phase_c <= ecc_bits(36'(gc_phase_d));
+      end
+    end
+`ifdef VM_UPSET
+    unique case (upset_reg)
+      5'd0: begin pc_q <= pc_d ^ upset_q[PCW-1:0]; pc_c <= (PROTECT ? ecc_bits(36'(pc_d)) : '0) ^ upset_c; end
+      5'd1: begin accu_q <= accu_d ^ upset_q[VALUEW-1:0]; accu_c <= (PROTECT ? ecc_bits(36'(accu_d)) : '0) ^ upset_c; end
+      5'd2: begin env_q <= env_d ^ upset_q[VALUEW-1:0]; env_c <= (PROTECT ? ecc_bits(36'(env_d)) : '0) ^ upset_c; end
+      5'd3: begin extra_args_q <= extra_args_d ^ upset_q[8-1:0]; extra_args_c <= (PROTECT ? ecc_bits(36'(extra_args_d)) : '0) ^ upset_c; end
+      5'd4: begin sp_q <= sp_d ^ upset_q[STACK_AW-1:0]; sp_c <= (PROTECT ? ecc_bits(36'(sp_d)) : '0) ^ upset_c; end
+      5'd5: begin trapsp_q <= trapsp_d ^ upset_q[STACK_AW-1:0]; trapsp_c <= (PROTECT ? ecc_bits(36'(trapsp_d)) : '0) ^ upset_c; end
+      5'd6: begin hp_q <= hp_d ^ upset_q[HEAP_AW-1:0]; hp_c <= (PROTECT ? ecc_bits(36'(hp_d)) : '0) ^ upset_c; end
+      5'd7: begin state_q <= state_d ^ upset_q[7-1:0]; state_c <= (PROTECT ? ecc_bits(36'(state_d)) : '0) ^ upset_c; end
+      5'd8: begin oo_id_q <= oo_id_d ^ upset_q[VALUEW-1:0]; oo_id_c <= (PROTECT ? ecc_bits(36'(oo_id_d)) : '0) ^ upset_c; end
+      5'd9: begin heap_lo_q <= heap_lo_d ^ upset_q[HEAP_AW+1-1:0]; heap_lo_c <= (PROTECT ? ecc_bits(36'(heap_lo_d)) : '0) ^ upset_c; end
+      5'd10: begin gc_semi_q <= gc_semi_d ^ upset_q[HEAP_AW+1-1:0]; gc_semi_c <= (PROTECT ? ecc_bits(36'(gc_semi_d)) : '0) ^ upset_c; end
+      5'd11: begin from_lo_q <= from_lo_d ^ upset_q[HEAP_AW+1-1:0]; from_lo_c <= (PROTECT ? ecc_bits(36'(from_lo_d)) : '0) ^ upset_c; end
+      5'd12: begin to_lo_q <= to_lo_d ^ upset_q[HEAP_AW+1-1:0]; to_lo_c <= (PROTECT ? ecc_bits(36'(to_lo_d)) : '0) ^ upset_c; end
+      5'd13: begin hp_limit_q <= hp_limit_d ^ upset_q[HEAP_AW+1-1:0]; hp_limit_c <= (PROTECT ? ecc_bits(36'(hp_limit_d)) : '0) ^ upset_c; end
+      5'd14: begin gc_free_q <= gc_free_d ^ upset_q[HEAP_AW+1-1:0]; gc_free_c <= (PROTECT ? ecc_bits(36'(gc_free_d)) : '0) ^ upset_c; end
+      5'd15: begin gc_scan_q <= gc_scan_d ^ upset_q[HEAP_AW+1-1:0]; gc_scan_c <= (PROTECT ? ecc_bits(36'(gc_scan_d)) : '0) ^ upset_c; end
+      5'd16: begin gc_scan_size_q <= gc_scan_size_d ^ upset_q[16-1:0]; gc_scan_size_c <= (PROTECT ? ecc_bits(36'(gc_scan_size_d)) : '0) ^ upset_c; end
+      5'd17: begin gc_i_q <= gc_i_d ^ upset_q[STACK_AW+1-1:0]; gc_i_c <= (PROTECT ? ecc_bits(36'(gc_i_d)) : '0) ^ upset_c; end
+      5'd18: begin gc_j_q <= gc_j_d ^ upset_q[16-1:0]; gc_j_c <= (PROTECT ? ecc_bits(36'(gc_j_d)) : '0) ^ upset_c; end
+      5'd19: begin gc_phase_q <= gc_phase_d ^ upset_q[3-1:0]; gc_phase_c <= (PROTECT ? ecc_bits(36'(gc_phase_d)) : '0) ^ upset_c; end
+      default: ;
+    endcase
+`endif
+    ecc_dead <= !reset && ecc_stopped;
   end
 
 endmodule
