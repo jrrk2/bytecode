@@ -5,10 +5,13 @@
 # specification, every 500 instructions).  At each collection the heap must be sound before and after, and the state
 # after must be the state before with its blocks moved, as the theorem says.
 # The RTL is not changed: if it lacks the collector fixes of gc.patch, a copy with them is used.
+# PROTECT=1 checks the RTL with its protected registers and memory parity.  UPSETS=1 (with it) also flips a bit of a protected register in
+# three cycles out of four: nothing may show.
 # Work files go to $BYTECODE_WORK/lean (default ~/bytecode-work/lean).  $FULL=1 also runs ../coq/coq_fact.ml to its
 # end: 33 million cycles, some 10 minutes and 7 GB of traces.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$(dirname "$0")/.." && pwd)
+PROTECT=${PROTECT:-0}; UPSETDEFS='+define+VM_UPSET -CFLAGS -DVM_UPSET'
 SEEDS=${1:-25}; RTL=${2:-$REPO/ocaml4142_vm_rtl.sv}; RTL=$(cd "$(dirname "$RTL")" && pwd)/$(basename "$RTL")
 W=${BYTECODE_WORK:-$HOME/bytecode-work}/lean; mkdir -p "$W"
 cd "$HERE"
@@ -20,13 +23,14 @@ if ! grep -q 'hm_rd_a\[VALUEW-1\]' "$RTL"; then
   RTL=$W/rtl/ocaml4142_vm_rtl.sv; echo "RTL: a copy with gc.patch"
 fi
 verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN -Wno-BLKANDNBLK --public-flat-rw \
-  -GEXTERNAL_IMAGE=1 +define+SYNTHESIS -CFLAGS -O2 -CFLAGS -I"$REPO" -I"$REPO" --Mdir "$W/obj" "$RTL" "$HERE/cosim.cpp" > "$W/verilate.log" 2>&1 \
+  -GEXTERNAL_IMAGE=1 -GPROTECT="1'b$PROTECT" +define+SYNTHESIS ${UPSETS:+$UPSETDEFS} -CFLAGS -DPROTECT=$PROTECT -CFLAGS -O2 -CFLAGS -I"$REPO" -I"$REPO" --Mdir "$W/obj" "$RTL" "$HERE/cosim.cpp" > "$W/verilate.log" 2>&1 \
   || { tail -20 "$W/verilate.log"; exit 1; }
 
 cycles=0; instrs=0; gcs=0; dirs=()
 run() {  # name [pattern] : the program in $W/name; how it should end
   local d=$W/$1 q
   q=$("$W/obj/Vocaml4142_vm_rtl" "$d" 2>&1 > "$d/rtl.txt")
+  upsets=$((${upsets:-0} + $(echo "$q" | awk '{print $2+0}'))); q=${q%% *}
   .lake/build/bin/cosim "$d" "$q" > "$d/model.txt" 2> "$d/model.err" || { cmp -s "$d/rtl.txt" "$d/model.txt" || {
     echo "RTL and model differ on $1:"; diff "$d/rtl.txt" "$d/model.txt" | head -4; }; cat "$d/model.err"; exit 1; }
   cmp -s "$d/rtl.txt" "$d/model.txt" || { echo "RTL and model differ on $1:"; diff "$d/rtl.txt" "$d/model.txt" | head -4; exit 1; }
@@ -93,4 +97,5 @@ edge closure 5  104 104 43 2 0
 edge closurerec 7  104 44 2 1 0 0
 edge grab 8  84 8  41 42 1 103 9 40 2  43 0 -8 104 9 1 33     # CLOSURE (3 words), then one argument of two (5)
 echo "cosimulation: $instrs instructions, $gcs collections, $cycles clock cycles, identical; RTL, model and specification agree"
+[ "${upsets:-0}" = 0 ] || echo "with $upsets upset bits in the protected registers"
 python3 cover.py "${dirs[@]}"
