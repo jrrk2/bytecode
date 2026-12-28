@@ -1,0 +1,30 @@
+--- a/io/comp.ml
++++ b/io/comp.ml
+@@ -3302,11 +3302,14 @@
+   | _ -> 0 - 2
+ 
+ (* the constructors' shape if the whole match can be one dispatch: every arm a constructor of the
+-   one type or a catch-all, and at least two constructor arms; else (-1, 0) *)
++   one type or a catch-all, and at least two constructor arms; else (-1, 0).  A catch-all with a when
++   rules it out too: a value whose guard is false would go on to the next arm with its constructor
++   still unknown, and in a dispatch the arms do not test for theirs. *)
+ and dispatch_shape arms =
+   let rec go l shape count = match l with
+     | [] -> if count >= 2 then shape else (0 - 1, 0)
+-    | (pat, _) :: r ->
++    | (pat, body) :: r ->
++      let catch_all () = match body with Guard _ -> (0 - 1, 0) | _ -> go r shape count in
+       (match pat with
+        | PCon (c, _) ->
+          (match ctor_layout c with
+@@ -3316,8 +3319,8 @@
+             else if (let (sc, sb) = shape in sc = nc && sb = nb) then go r shape (count + 1)   (* ints, not a tuple: caml_equal is not in the processor *)
+             else (0 - 1, 0)
+           | Err _ -> (0 - 1, 0))
+-       | PWild -> go r shape count
+-       | PVar _ -> go r shape count
++       | PWild -> catch_all ()
++       | PVar _ -> catch_all ()
+        | _ -> (0 - 1, 0)) in
+   go arms (0 - 1, 0) 0
+ 

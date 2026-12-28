@@ -1,0 +1,50 @@
+--- a/io/comp.ml	2026-12-26 09:46:39.299375532 +0000
++++ b/io/comp.ml	2026-12-26 09:47:00.784073717 +0000
+@@ -2336,14 +2336,17 @@
+   (!img_send_hook) (32 + 4 * w0) 1024 (fun (i : int) -> iw_b (a + i));
+   iw_flushed := w0 + 256
+ 
++(* a word's top byte with its sign, so that a negative constant is read back as itself, on a 64-bit host too *)
++let signed8 b = (b lxor 0x80) - 0x80
++
+ let iw_rd w =
+   if w < 256 then
+     int_of_char (bytes_get iw_first (4 * w)) lor (int_of_char (bytes_get iw_first (4 * w + 1)) lsl 8)
+-    lor (int_of_char (bytes_get iw_first (4 * w + 2)) lsl 16) lor (int_of_char (bytes_get iw_first (4 * w + 3)) lsl 24)
++    lor (int_of_char (bytes_get iw_first (4 * w + 2)) lsl 16) lor (signed8 (int_of_char (bytes_get iw_first (4 * w + 3))) lsl 24)
+   else if w < !iw_flushed then begin puts "image: a patch reaches back past the window"; newline (); 0 end
+   else begin
+     let a = iw_slot w in
+-    iw_b a lor (iw_b (a + 1) lsl 8) lor (iw_b (a + 2) lsl 16) lor (iw_b (a + 3) lsl 24)
++    iw_b a lor (iw_b (a + 1) lsl 8) lor (iw_b (a + 2) lsl 16) lor (signed8 (iw_b (a + 3)) lsl 24)
+   end
+ 
+ let iw_wr w v =
+@@ -2364,10 +2367,10 @@
+   if !img_mode && !img_dev <> 0 then iw_rd w
+   else if !img_mode then begin
+     let a = 0x100000 + !img_at + 32 + w * 4 in
+-    io_read a lor (io_read (a + 1) lsl 8) lor (io_read (a + 2) lsl 16) lor (io_read (a + 3) lsl 24)
++    io_read a lor (io_read (a + 1) lsl 8) lor (io_read (a + 2) lsl 16) lor (signed8 (io_read (a + 3)) lsl 24)
+   end else begin
+     let a = code_win + w * 4 in
+-    io_read a lor (io_read (a + 1) lsl 8) lor (io_read (a + 2) lsl 16) lor (io_read (a + 3) lsl 24)
++    io_read a lor (io_read (a + 1) lsl 8) lor (io_read (a + 2) lsl 16) lor (signed8 (io_read (a + 3)) lsl 24)
+   end
+ 
+ let code_wr w v =
+@@ -3043,11 +3046,11 @@
+     if not_b (comp env lo) then false
+     else begin
+       emit op_push;
+-      let e1 = x :: env in
+-      if not_b (comp e1 hi) then false
++      (* the limit is outside the scope of the variable: for i = 0 to i - 1 counts to the i there was before *)
++      if not_b (comp ("" :: env) hi) then false
+       else begin
+         emit op_push;
+-        let e2 = "" :: e1 in
++        let e2 = "" :: x :: env in
+         emit op_acc; emit 0; emit op_push;                  (* the limit, copied *)
+         emit op_acc; emit 2;                                (* the variable *)
+         emit (if up then op_leint else op_geint);

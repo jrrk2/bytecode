@@ -1,0 +1,52 @@
+--- a/ocaml4142_vm_rtl.sv
++++ b/ocaml4142_vm_rtl.sv
+@@ -1783,6 +1783,10 @@
+ 
+             BOOLNOT: accu <= (accu == VAL_FALSE) ? VAL_TRUE : VAL_FALSE;
+ 
++            // ISINT: is accu an immediate?  ocamlc emits it for a match on a type with one constant
++            // constructor and several others, such as Coq's Z (Z0 | Zpos | Zneg).
++            ISINT: accu <= accu[0] ? VAL_TRUE : VAL_FALSE;
++
+             BRANCH: begin
+               pc <= pc + $signed(offset) - 1;
+             end
+@@ -2487,7 +2491,7 @@
+                   accu <= VAL_UNIT;
+                 end
+               endcase
+-              sp += 1;
++              sp <= sp + 1;
+             end
+ 
+             C_CALL3:
+@@ -2523,25 +2527,25 @@
+               $display("Unsupported C_CALL3: 0x%x", imm);
+               `endif
+               accu <= VAL_UNIT;
+-              sp += 2;
++              sp <= sp + 2;
+             end
+ 
+             C_CALL4: begin
+ 
+               accu <= VAL_UNIT;
+-              sp += 3;
++              sp <= sp + 3;
+             end
+ 
+             C_CALL5: begin
+ 
+               accu <= VAL_UNIT;
+-              sp += 4;
++              sp <= sp + 4;
+             end
+ 
+             C_CALLN: begin
+ 
+               accu <= VAL_UNIT;
+-              sp += imm;
++              sp <= sp + imm;
+             end
+ 
+             // ATOM n, ATOM0 and the PUSH forms: an empty block of tag n.  The runtime's Atom(n) is one shared static block; here it is a
