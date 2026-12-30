@@ -17,9 +17,13 @@ inductive St
   | APPTERM1_WRITE | APPTERM2_READ_ARGS | APPTERM2_WRITE_ARGS | APPTERM3_READ_ARGS | APPTERM3_WRITE_ARGS
   | APPTERM_COPY | APPTERM1_SETPC | APPTERM2_SETPC | APPTERM3_SETPC
   | RETURN_READ_FRAME | RETURN_RESTORE | RESTART_HDR | RESTART_ARG | RESTART_ENV
-  | ALLOC_HDR | ALLOC_FIELD | ALLOC_DONE | ALLOC_PUSH | SWITCH_TAG | SWITCH_JUMP
+  | ALLOC_HDR | ALLOC_FIELD | ALLOC_DONE | ALLOC_PUSH | SWITCH_TAG | SWITCH_JUMP | CMP_TAG
   | GC_START | GC_ROOT | GC_ROOT_WB | GC_FWD | GC_COPY | GC_MARK | GC_SCAN | GC_SCAN_FIELD | GC_SCAN_WB | GC_DONE
   | GC_VERIFY | GC_CHECK                              -- self-checks: DEBUG_TRACE, on by default
+  | PUSHTRAP_WRITE_FRAME | POPTRAP | RAISE_ENTER | RAISE_READ | RAISE_FRAME
+  | VECTLENGTH_CALC | ARRBOUND_GET | ARRBOUND_SET | SETVECTITEM_WRITE | MAKEVECT
+  | STRLEN_HDR | STRLEN_LAST | STRBOUND_HDR | STRBOUND_LAST | STRGET_READ | STREQ_HDR | STREQ_WORD | BYTESET_RMW | CREATE_BYTES
+  | UNCAUGHT                                           -- S_DONE with uncaught_exn: the machine halts
   | ZERO_DIVIDE | STACK_OVERFLOW | BOUND_ERROR | OUT_OF_MEMORY
   | OUTSIDE                                            -- a path that is not modelled
   deriving DecidableEq, Repr
@@ -67,6 +71,7 @@ structure Rtl where
   accu : W
   env : W
   extra_args : BitVec 8
+  trapsp : BitVec 15
   sp : BitVec 15
   hp : BitVec 18
   hp_limit : BitVec 19
@@ -100,6 +105,16 @@ structure Rtl where
   temp_return_env : W
   temp_extra_args : BitVec 8
   temp_index : W
+  temp_base_ptr : W
+  temp_value : W
+  vec_init : W
+  bound_next : St
+  str_words : BitVec 16
+  str_byte : BitVec 2
+  byte_value : BitVec 8
+  str2_addr : BitVec 18
+  streq_negate : Bool
+  cmp_negate : Bool
   op_cycle_count : BitVec 8
   restart_n : BitVec 8
   alloc_wosize : BitVec 32
@@ -142,7 +157,7 @@ def has_imm8 : Op → Bool
   | .acc none | .pushacc none | .pop | .assign | .envacc none | .pushenvacc none | .getfield none | .setfield none
   | .offsetclosure none | .pushoffsetclosure none | .getglobal | .pushgetglobal | .setglobal
   | .push_retaddr | .apply | .appterm1 | .appterm2 | .appterm3 | .return | .grab
-  | .makeblock1 | .makeblock2 | .makeblock3 | .atom | .pushatom | .switch => true
+  | .makeblock1 | .makeblock2 | .makeblock3 | .atom | .pushatom | .switch | .pushtrap | .ccall1 | .ccall2 | .ccall3 => true
   | _ => false
 def has_imm16 : Op → Bool
   | .brcmp _ | .appterm | .closure | .closurerec | .getglobalfield | .pushgetglobalfield | .makeblock => true
@@ -213,6 +228,8 @@ def alloc_need (r : Rtl) : BitVec 32 :=
   | .closure => 3 + r.nvars
   | .closurerec => 3 * r.imm + r.nvars
   | .grab => if r.extra_args.setWidth 32 < r.imm then 5 + r.extra_args.setWidth 32 else 0
+  | .ccall1 => if r.imm = 82 then if 262139#32 < Int_val r.accu then 0 else (Int_val r.accu >>> 2) + 2 else 0
+  | .ccall2 => if r.imm = 241 then if 65535#32 < Int_val r.accu then 0 else Int_val r.accu + 1 else 0
   | _ => 0
 
 /-- S_EXEC. -/
@@ -240,7 +257,11 @@ def exec_body (r : Rtl) : Rtl :=
     else
       let immediate := r.accu.getLsbD 0 || r.st_rd_a.getLsbD 0
       let block_compare := match c with | .gt | .ge => false | _ => true     -- these two have no float case
-      if block_compare && !immediate then { d with state := .OUTSIDE }       -- S_CMP_TAG
+      if block_compare && !immediate then
+        match c with
+        | .eq => { d with cmp_negate := false, temp_heap_addr := Heap_index_of_ptr r.accu, state := .CMP_TAG }
+        | .neq => { d with cmp_negate := true, temp_heap_addr := Heap_index_of_ptr r.accu, state := .CMP_TAG }
+        | _ => { d with state := .OUTSIDE }                                  -- the order of two boxed floats
       else { d with accu := ite' (cmp c r.accu r.st_rd_a), sp := r.sp + 1 }
   | .neg => { d with accu := Val_int (-(Int_val r.accu)) }
   | .boolnot => { d with accu := ite' (r.accu == VAL_FALSE) }
@@ -346,6 +367,59 @@ def exec_body (r : Rtl) : Rtl :=
                                       state := .SWITCH_JUMP }
     else { d with temp_heap_addr := Heap_index_of_ptr r.accu, state := .SWITCH_TAG }
   | .check_signals => d
+  | .pushtrap => { d with op_cycle_count := 0, state := .PUSHTRAP_WRITE_FRAME }
+  | .poptrap => { d with state := .POPTRAP }
+  | .raise => { d with state := .RAISE_ENTER }
+  | .getbyte =>
+    if !r.rd_phase then request
+    else { d with temp_base_ptr := r.accu, temp_index := (Int_val r.st_rd_a).signExtend 36, bound_next := .STRGET_READ, sp := r.sp + 1, state := .STRBOUND_HDR }
+  | .setbyte =>
+    if !r.rd_phase then { request with st_rd_b := r.stack_mem (r.sp + 1) }
+    else { d with temp_base_ptr := r.accu, temp_index := (Int_val r.st_rd_a).signExtend 36, byte_value := r.st_rd_b.extractLsb' 1 8,
+                  sp := r.sp + 2, accu := Val_int 0, bound_next := .BYTESET_RMW, state := .STRBOUND_HDR }
+  | .getvect =>
+    if !r.rd_phase then request
+    else { d with temp_index := (Int_val r.st_rd_a).signExtend 36, temp_heap_addr := Heap_index_of_ptr r.accu, sp := r.sp + 1, state := .HEAP_READ, next_state_after_mem := .ARRBOUND_GET }
+  | .setvect =>
+    if !r.rd_phase then { request with st_rd_b := r.stack_mem (r.sp + 1) }
+    else { d with temp_index := (Int_val r.st_rd_a).signExtend 36, temp_value := r.st_rd_b, temp_base_ptr := r.accu, temp_heap_addr := Heap_index_of_ptr r.accu,
+                  state := .HEAP_READ, next_state_after_mem := .ARRBOUND_SET }
+  | .vectlength => { d with temp_heap_addr := Heap_index_of_ptr r.accu, state := .HEAP_READ, next_state_after_mem := .VECTLENGTH_CALC }
+  -- the C primitives; the others are not modelled
+  | .ccall1 => if r.imm = 278 ∨ r.imm = 247 then { d with temp_heap_addr := Heap_index_of_ptr r.accu, state := .STRLEN_HDR }
+    else if r.imm = 82 then
+      if 262139#32 < Int_val r.accu then { d with state := .BOUND_ERROR }
+      else { d with alloc_base := r.hp.setWidth 32, alloc_wosize := (Int_val r.accu >>> 2) + 1, temp_index := (Int_val r.accu).signExtend 36,
+                    heap_mem := write r.heap_mem r.hp (Make_header ((Int_val r.accu >>> 2) + 1) 252), alloc_i := 0, state := .CREATE_BYTES }
+    else if r.imm = 356 then d
+    else { d with state := .OUTSIDE }
+  | .ccall2 =>
+    if !r.rd_phase then request
+    else
+      let d := { d with sp := r.sp + 1 }
+      if r.imm = 13 ∨ r.imm = 12 then
+        { d with temp_index := (Int_val r.st_rd_a).signExtend 36, temp_heap_addr := Heap_index_of_ptr r.accu, state := .HEAP_READ, next_state_after_mem := .ARRBOUND_GET }
+      else if r.imm = 241 then
+        if 65535#32 < Int_val r.accu then { d with state := .BOUND_ERROR }
+        else if Int_val r.accu = 0 then
+          { d with alloc_wosize := 0, alloc_tag := 0, alloc_prefix := 0, alloc_nfuncs := 0, alloc_use_accu := false, alloc_push_result := false, alloc_then_return := false, state := .ALLOC_HDR }
+        else { d with vec_init := r.st_rd_a, alloc_base := r.hp.setWidth 32, alloc_wosize := Int_val r.accu, heap_mem := write r.heap_mem r.hp (Make_header (Int_val r.accu) 0),
+                      alloc_i := 0, state := .MAKEVECT }
+      else if r.imm = 347 ∨ r.imm = 58 then
+        { d with temp_base_ptr := r.accu, temp_index := (Int_val r.st_rd_a).signExtend 36, bound_next := .STRGET_READ, state := .STRBOUND_HDR }
+      else if r.imm = 346 ∨ r.imm = 355 then
+        { d with temp_heap_addr := Heap_index_of_ptr r.accu, str2_addr := Heap_index_of_ptr r.st_rd_a, streq_negate := r.imm == 355, state := .STREQ_HDR }
+      else { d with state := .OUTSIDE }
+  | .ccall3 =>
+    if r.imm = 15 ∨ r.imm = 14 then
+      if !r.rd_phase then { request with st_rd_b := r.stack_mem (r.sp + 1) }
+      else { d with temp_index := (Int_val r.st_rd_a).signExtend 36, temp_value := r.st_rd_b, temp_base_ptr := r.accu, temp_heap_addr := Heap_index_of_ptr r.accu,
+                    state := .HEAP_READ, next_state_after_mem := .ARRBOUND_SET }
+    else if r.imm = 68 then
+      if !r.rd_phase then { request with st_rd_b := r.stack_mem (r.sp + 1) }
+      else { d with temp_base_ptr := r.accu, temp_index := (Int_val r.st_rd_a).signExtend 36, byte_value := r.st_rd_b.extractLsb' 1 8, sp := r.sp + 2, accu := Val_int 0,
+                    bound_next := .BYTESET_RMW, state := .STRBOUND_HDR }
+    else { d with state := .OUTSIDE }
 
 /-- S_EXEC: an instruction that would not fit in the heap goes to the collector instead. -/
 def exec_arm (r : Rtl) : Rtl :=
@@ -652,6 +726,79 @@ def vm_edge (valid oob : Bool) (rdata : BitVec 32) (r : Rtl) : Rtl :=
       let i : BitVec 24 := (r.imm.setWidth 16).setWidth 24 + (hdr_tag r.hm_rd_a).setWidth 24
       { body with temp_index := i.setWidth 36, pc := r.pc + i, state := .SWITCH_JUMP }
   | .SWITCH_JUMP => if !valid then body else { body with pc := r.pc - r.temp_index.setWidth 24 + rdata.setWidth 24, state := .DONE }
+  | .PUSHTRAP_WRITE_FRAME =>
+    if c = 0 then put (r.sp - 4) (Make_codeptr (r.pc - 1 + r.imm.setWidth 24)) body
+    else if c = 1 then put (r.sp - 3) (r.trapsp.setWidth 35 ++ 1#1) body
+    else if c = 2 then put (r.sp - 2) r.env body
+    else if c = 3 then { body with stack_mem := write r.stack_mem (r.sp - 1) (Val_int (r.extra_args.setWidth 32)), sp := r.sp - 4, trapsp := r.sp - 4, state := .DONE }
+    else body
+  | .POPTRAP =>
+    if !r.rd_phase then read_stack (r.sp + 1)
+    else { body with trapsp := r.st_rd_a.extractLsb' 1 15, sp := r.sp + 4, state := .DONE }
+  | .RAISE_ENTER => if r.trapsp = 32767#15 then { body with state := .UNCAUGHT } else { body with sp := r.trapsp, state := .RAISE_READ }
+  | .RAISE_READ =>
+    if !r.rd_phase then { read_stack r.trapsp with st_rd_b := r.stack_mem (r.trapsp + 1) }
+    else { body with pc := Codeptr_val r.st_rd_a, trapsp := r.st_rd_b.extractLsb' 1 15, temp_stack_addr := r.trapsp, state := .RAISE_FRAME }
+  | .RAISE_FRAME =>
+    if !r.rd_phase then { read_stack (r.temp_stack_addr + 2) with st_rd_b := r.stack_mem (r.temp_stack_addr + 3) }
+    else { body with env := r.st_rd_a, extra_args := (Int_val r.st_rd_b).setWidth 8, sp := r.temp_stack_addr + 4, state := .DONE }
+  | .ZERO_DIVIDE =>
+    if !r.rd_phase then { r with gm_rd_a := r.globals_mem 5, rd_phase := true }
+    else { body with accu := r.gm_rd_a, state := .RAISE_ENTER }
+  | .CMP_TAG =>
+    if !r.rd_phase then read_heap r.temp_heap_addr
+    else if hdr_tag r.hm_rd_a = 253#8 then { body with state := .OUTSIDE }         -- boxed floats: the floating-point unit
+    else { body with accu := ite' (r.cmp_negate ^^ (r.accu == r.st_rd_a)), sp := r.sp + 1, state := .DONE }
+  | .VECTLENGTH_CALC => { body with accu := ((hdr_size r.temp_heap_val).setWidth 36 <<< 1) ||| 1, state := .DONE }
+  | .BOUND_ERROR =>
+    if !r.rd_phase then { r with gm_rd_a := r.globals_mem 8191, rd_phase := true }
+    else { body with accu := r.gm_rd_a, state := .RAISE_ENTER }
+  | .ARRBOUND_GET =>
+    if (hdr_size r.temp_heap_val).setWidth 36 ≤ r.temp_index then { body with state := .BOUND_ERROR }
+    else { body with temp_heap_addr := r.temp_heap_addr + 1 + r.temp_index.setWidth 18, state := .HEAP_READ, next_state_after_mem := .GETFIELD_DONE }
+  | .ARRBOUND_SET =>
+    if (hdr_size r.temp_heap_val).setWidth 36 ≤ r.temp_index then { body with state := .BOUND_ERROR } else { body with state := .SETVECTITEM_WRITE }
+  | .SETVECTITEM_WRITE =>
+    { body with heap_mem := write r.heap_mem (Heap_index_of_ptr r.temp_base_ptr + r.temp_index.setWidth 18 + 1) r.temp_value, sp := r.sp + 2, accu := Val_int 0, state := .DONE }
+  | .MAKEVECT =>
+    if r.alloc_i.setWidth 32 = r.alloc_wosize then
+      { body with hp := (r.alloc_base + 1 + r.alloc_wosize).setWidth 18, accu := Ptr_of_heap_index (r.alloc_base.setWidth 18), state := .DONE }
+    else { body with heap_mem := write r.heap_mem (r.alloc_base.setWidth 18 + 1 + r.alloc_i.setWidth 18) r.vec_init, alloc_i := r.alloc_i + 1 }
+  | .STRLEN_HDR =>
+    if !r.rd_phase then read_heap r.temp_heap_addr
+    else { body with str_words := hdr_size r.hm_rd_a, temp_heap_addr := r.temp_heap_addr + (hdr_size r.hm_rd_a).setWidth 18, state := .STRLEN_LAST }
+  | .STRLEN_LAST =>
+    if !r.rd_phase then read_heap r.temp_heap_addr
+    else { body with accu := Val_int ((r.str_words.setWidth 32 <<< 2) - 1 - (r.hm_rd_a.extractLsb' 24 8).setWidth 32), state := .DONE }
+  | .STRBOUND_HDR =>
+    if !r.rd_phase then read_heap (Heap_index_of_ptr r.temp_base_ptr)
+    else { body with str_words := hdr_size r.hm_rd_a, temp_heap_addr := Heap_index_of_ptr r.temp_base_ptr + (hdr_size r.hm_rd_a).setWidth 18, state := .STRBOUND_LAST }
+  | .STRBOUND_LAST =>
+    if !r.rd_phase then read_heap r.temp_heap_addr
+    else if (r.str_words.setWidth 36 <<< 2) - 1 - (r.hm_rd_a.extractLsb' 24 8).setWidth 36 ≤ r.temp_index then { body with state := .BOUND_ERROR }
+    else { body with temp_heap_addr := Heap_index_of_ptr r.temp_base_ptr + 1 + r.temp_index.extractLsb' 2 18, str_byte := r.temp_index.extractLsb' 0 2, state := r.bound_next }
+  | .STRGET_READ =>
+    if !r.rd_phase then read_heap r.temp_heap_addr
+    else { body with accu := Val_int ((r.hm_rd_a >>> (8 * r.str_byte.toNat)).setWidth 8 |>.setWidth 32), state := .DONE }
+  | .BYTESET_RMW =>
+    if !r.rd_phase then read_heap r.temp_heap_addr
+    else { body with heap_mem := write r.heap_mem r.temp_heap_addr ((r.hm_rd_a &&& ~~~(255#36 <<< (8 * r.str_byte.toNat))) ||| (r.byte_value.setWidth 36 <<< (8 * r.str_byte.toNat))),
+                     state := .DONE }
+  | .CREATE_BYTES =>
+    if r.alloc_i.setWidth 32 = r.alloc_wosize then
+      { body with hp := (r.alloc_base + 1 + r.alloc_wosize).setWidth 18, accu := Ptr_of_heap_index (r.alloc_base.setWidth 18), state := .DONE }
+    else { body with heap_mem := write r.heap_mem (r.alloc_base.setWidth 18 + 1 + r.alloc_i.setWidth 18)
+                       (if r.alloc_i.setWidth 32 = r.alloc_wosize - 1 then (((4 * r.alloc_wosize - 1).setWidth 8 - r.temp_index.setWidth 8) ++ 0#24 : BitVec 32).setWidth 36 else 0)
+                     alloc_i := r.alloc_i + 1 }
+  | .STREQ_HDR =>
+    if !r.rd_phase then { read_heap r.temp_heap_addr with gc := { r.gc with hm_rd_b := r.heap_mem r.str2_addr } }
+    else if hdr_size r.hm_rd_a ≠ hdr_size r.gc.hm_rd_b then { body with accu := ite' r.streq_negate, state := .DONE }
+    else { body with alloc_wosize := (hdr_size r.hm_rd_a).setWidth 32, alloc_i := 0, state := .STREQ_WORD }
+  | .STREQ_WORD =>
+    if r.alloc_i.setWidth 32 = r.alloc_wosize then { body with accu := ite' !r.streq_negate, state := .DONE }
+    else if !r.rd_phase then { read_heap (r.temp_heap_addr + 1 + r.alloc_i.setWidth 18) with gc := { r.gc with hm_rd_b := r.heap_mem (r.str2_addr + 1 + r.alloc_i.setWidth 18) } }
+    else if r.hm_rd_a ≠ r.gc.hm_rd_b then { body with accu := ite' r.streq_negate, state := .DONE }
+    else { body with alloc_i := r.alloc_i + 1 }
   | .DONE => { body with state := .FETCH }
   | _ => gc_edge r
 

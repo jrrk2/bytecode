@@ -45,11 +45,24 @@ def World.add (W : World) (a : BitVec 18) (o : Obj) : World where
 def allocd (σ : Spec) (n : Nat) (tag : BitVec 8) (v : Nat → Value) : Spec :=
   { σ with accu := .block σ.hp, hp := σ.hp + BitVec.ofNat 18 (n + 1),
            heap := lay σ.heap σ.hp (n + 1) fun i => if i = 0 then .hdr (BitVec.ofNat 16 n) tag else .val (v (i - 1)) }
+/-- The same, whatever the fields are. -/
+def allocc (σ : Spec) (n : Nat) (tag : BitVec 8) (v : Nat → Cell) : Spec :=
+  { σ with accu := .block σ.hp, hp := σ.hp + BitVec.ofNat 18 (n + 1),
+           heap := lay σ.heap σ.hp (n + 1) fun i => if i = 0 then .hdr (BitVec.ofNat 16 n) tag else v (i - 1) }
 
 theorem Ok.hp_new (O : Ok F W μ σ) : W.obj σ.hp = none := by
   cases h : W.obj σ.hp with
   | none => rfl
-  | some o => have := O.inHalf (O.mem _ o h).1; omega
+  | some o =>
+    have h2 := (fit_halves O.fit).2.2; have h3 := O.snd.blocks.le
+    cases o with
+    | exn k => have h1 := (O.exn _ k h).low; omega
+    | str s =>
+      rcases (O.strs _ s h).place with h1 | h1
+      · have := O.inHalf h1; omega
+      · omega
+    | bytes l n => have := O.inHalf (O.byt _ l n h).place; omega
+    | _ => have := O.inHalf (O.mem _ _ h).1; omega
 
 theorem carry_add (O : Ok F W μ σ) {o : Obj} (x : Value) : Carry W x (W.add σ.hp o) x := by
   cases x with
@@ -60,60 +73,72 @@ theorem carry_add (O : Ok F W μ σ) {o : Obj} (x : Value) : Carry W x (W.add σ
     simp only [World.add]; rw [if_neg]; · exact h
     rintro rfl; rw [O.hp_new] at h; cases h
 
-theorem objOk_store {μ' : Store} {heap : BitVec 18 → Cell} {a : BitVec 18} {n : Nat} {o : Obj} (g : ∀ l i, o = .cell l → μ'.cells l i = μ.cells l i) (h : ObjOk F W μ heap a n o) : ObjOk F W μ' heap a n o := by
+theorem objOk_store {μ' : Store} {heap : BitVec 18 → Cell} {a : BitVec 18} {n : Nat} {o : Obj} (g : ∀ l k i, o = .cell l k → μ'.cells l i = μ.cells l i) (h : ObjOk F W μ heap a n o) : ObjOk F W μ' heap a n o := by
   cases o with
-  | cell l => intro i v hv; rw [g l i rfl] at hv; exact h i v hv
+  | cell l k => exact ⟨h.1, fun i v hv => by rw [g l k i rfl] at hv; exact h.2 i v hv⟩
   | clo _ _ _ _ => exact h
   | pap _ _ _ _ => exact h
   | data _ _ => exact h
+  | exn _ => exact h
+  | str _ => exact h
+  | bytes _ _ => exact h
 
-/-- **Allocation.**  A new record gets the next name in the store. -/
-theorem alloc_new (O : Ok F W μ σ) {μ' : Store} {n : Nat} {tag : BitVec 8} {v : Nat → Value} {o : Obj} (hn : n < 65536) (hr : σ.hp.toNat + n + 1 ≤ σ.limit.toNat)
-    (ht : TagOk o tag) (ht' : tag ≠ infixTag) (hv : ∀ i, i < n → G F W σ (v i)) (hrec : ∀ l, o = .cell l → l = μ.next ∧ μ.next < μ'.next)
+/-- **Allocation.**  What is new in the store gets the next name. -/
+theorem alloc_gen (O : Ok F W μ σ) {μ' : Store} {n : Nat} {tag : BitVec 8} {v : Nat → Cell} {o : Obj} (hn : n < 65536) (hr : σ.hp.toNat + n + 1 ≤ σ.limit.toNat)
+    (ht' : tag ≠ infixTag) (hv : scanned tag → ∀ i, i < n → ∃ x, v i = .val x ∧ G F W σ x) (hrec : ∀ l, o.name = some l → l = μ.next ∧ μ.next < μ'.next)
+    (hx : (∀ k, o ≠ .exn k) ∧ ∀ s, o ≠ .str s)
     (hglob : μ'.globs = μ.globs) (hnext : μ.next ≤ μ'.next) (hold : ∀ l i, l < μ.next → μ'.cells l i = μ.cells l i)
-    (ho : ObjOk F (W.add σ.hp o) μ' (allocd σ n tag v).heap σ.hp n o) :
-    Ok F (W.add σ.hp o) μ' (allocd σ n tag v) := by
+    (ho : ¬ o.still → TagOk o tag ∧ ObjOk F (W.add σ.hp o) μ' (allocc σ n tag v).heap σ.hp n o)
+    (hb : ∀ l k, o = .bytes l k → BytesOk (W.add σ.hp o) μ' (allocc σ n tag v).heap σ.hp l k) :
+    Ok F (W.add σ.hp o) μ' (allocc σ n tag v) := by
   have so := O.snd
   have hf := (fit_halves O.fit).2
   have hlim : σ.limit.toNat = (F.half σ).lo + (F.half σ).semi := by
     obtain ⟨h0, h⟩ := O.fit; simp only [Mem.half]; omega
   have htop := so.top
   have hN : σ.hp.toNat + (n + 1) ≤ 2 ^ 18 := by omega
-  have old : ∀ x : BitVec 18, x.toNat < σ.hp.toNat → (allocd σ n tag v).heap x = σ.heap x := fun x hx => by
-    exact lay_out σ.heap σ.hp (n + 1) (fun i => if i = 0 then Cell.hdr (BitVec.ofNat 16 n) tag else .val (v (i - 1))) hN hx
-  have hdr : (allocd σ n tag v).heap (A σ.hp.toNat) = .hdr (BitVec.ofNat 16 n) tag := by
-    have := lay_nat σ.heap σ.hp (n + 1) (fun i => if i = 0 then Cell.hdr (BitVec.ofNat 16 n) tag else .val (v (i - 1))) (i := 0) hN (by omega)
+  have old : ∀ x : BitVec 18, x.toNat < σ.hp.toNat → (allocc σ n tag v).heap x = σ.heap x := fun x hx => by
+    exact lay_out σ.heap σ.hp (n + 1) (fun i => if i = 0 then Cell.hdr (BitVec.ofNat 16 n) tag else v (i - 1)) hN hx
+  have hdr : (allocc σ n tag v).heap (A σ.hp.toNat) = .hdr (BitVec.ofNat 16 n) tag := by
+    have := lay_nat σ.heap σ.hp (n + 1) (fun i => if i = 0 then Cell.hdr (BitVec.ofNat 16 n) tag else v (i - 1)) (i := 0) hN (by omega)
     exact this
-  have new : ∀ i, i < n → (allocd σ n tag v).heap (A (σ.hp.toNat + 1 + i)) = .val (v i) := fun i hi => by
-    have := lay_nat σ.heap σ.hp (n + 1) (fun i => if i = 0 then Cell.hdr (BitVec.ofNat 16 n) tag else .val (v (i - 1))) (i := i + 1) hN (by omega)
+  have new : ∀ i, i < n → (allocc σ n tag v).heap (A (σ.hp.toNat + 1 + i)) = v i := fun i hi => by
+    have := lay_nat σ.heap σ.hp (n + 1) (fun i => if i = 0 then Cell.hdr (BitVec.ofNat 16 n) tag else v (i - 1)) (i := i + 1) hN (by omega)
     rw [show σ.hp.toNat + 1 + i = σ.hp.toNat + (i + 1) by omega]
-    rw [show (allocd σ n tag v).heap = lay σ.heap σ.hp (n + 1) fun i => if i = 0 then .hdr (BitVec.ofNat 16 n) tag else .val (v (i - 1)) from rfl, this]
+    rw [show (allocc σ n tag v).heap = lay σ.heap σ.hp (n + 1) fun i => if i = 0 then .hdr (BitVec.ofNat 16 n) tag else v (i - 1) from rfl, this]
     rw [if_neg (by omega)]; rfl
   have inB : ∀ a, a ∈ W.B → a + 1 + bsize σ a ≤ σ.hp.toNat := fun a ha => (O.inHalf ha).2.1
   have hpB : σ.hp.toNat ∉ W.B := fun h => by have := inB _ h; omega
-  have hA : ∀ a, a ∈ W.B → (allocd σ n tag v).heap (A a) = σ.heap (A a) := fun a ha => old _ (by have := inB a ha; rw [A_toNat (by omega)]; omega)
-  have hs : ∀ a, a ∈ W.B → bsize (allocd σ n tag v) a = bsize σ a ∧ btag (allocd σ n tag v) a = btag σ a := fun a ha => by
+  have hA : ∀ a, a ∈ W.B → (allocc σ n tag v).heap (A a) = σ.heap (A a) := fun a ha => old _ (by have := inB a ha; rw [A_toNat (by omega)]; omega)
+  have hs : ∀ a, a ∈ W.B → bsize (allocc σ n tag v) a = bsize σ a ∧ btag (allocc σ n tag v) a = btag σ a := fun a ha => by
     simp only [bsize, btag, hA a ha, and_self]
-  have hsn : bsize (allocd σ n tag v) σ.hp.toNat = n ∧ btag (allocd σ n tag v) σ.hp.toNat = tag := by
+  have hsn : bsize (allocc σ n tag v) σ.hp.toNat = n ∧ btag (allocc σ n tag v) σ.hp.toNat = tag := by
     simp only [bsize, btag, hdr, and_true, BitVec.toNat_ofNat]; omega
-  have hl : F.half (allocd σ n tag v) = F.half σ := half_congr rfl
-  have keep : ∀ {w : Value}, G F W σ w → Good (allocd σ n tag v) (F.half σ) (W.add σ.hp o).B w := fun {w} hw =>
+  have hl : F.half (allocc σ n tag v) = F.half σ := half_congr rfl
+  have keep : ∀ {w : Value}, G F W σ w → Good (allocc σ n tag v) (F.half σ) (W.add σ.hp o).B w := fun {w} hw =>
     good_keep (fun a ha => List.mem_append_left _ ha) (fun a ha => (hs a ha).1) (fun b _ g1 g2 g3 => by
       have := inB _ g1
       have e := old b (by omega)
       constructor
       · unfold base; rw [e]
       · unfold inner; rw [e]) hw
-  have hself : Good (allocd σ n tag v) (F.half σ) (W.add σ.hp o).B (.block σ.hp) := by
+  have hself : Good (allocc σ n tag v) (F.half σ) (W.add σ.hp o).B (.block σ.hp) := by
     intro b e; cases e
-    have h1 := base_plain (s := allocd σ n tag v) (b := σ.hp) (by rw [← A_of σ.hp]; exact hdr) ht'
+    have h1 := base_plain (s := allocc σ n tag v) (b := σ.hp) (by rw [← A_of σ.hp]; exact hdr) ht'
     refine ⟨fun _ => ?_, fun h => absurd ⟨?_, ?_⟩ h⟩
     · rw [h1.1, h1.2]; exact ⟨by simp [World.add], rfl, Nat.zero_le _, by omega⟩
     · have := so.blocks.le; omega
     · omega
-  have hpn : (allocd σ n tag v).hp.toNat = σ.hp.toNat + (n + 1) := by
+  have hpn : (allocc σ n tag v).hp.toNat = σ.hp.toNat + (n + 1) := by
     show (σ.hp + BitVec.ofNat 18 (n + 1)).toNat = _; rw [BitVec.toNat_add, BitVec.toNat_ofNat]; omega
-  refine { fit := O.fit, snd := ?_, mem := ?_, inj := ?_, fresh := ?_, globs := ?_ }
+  have low : F.low ≤ σ.hp.toNat := by have := (fit_halves O.fit).2.2; have := so.blocks.le; omega
+  have hexn : ∀ a k, (W.add σ.hp o).obj a = some (.exn k) → W.obj a = some (.exn k) := fun a k h => by
+    simp only [World.add] at h
+    split at h
+    · cases h; exact absurd rfl (hx.1 k)
+    · exact h
+  refine { fit := O.fit, snd := ?_, mem' := ?_, inj' := ?_, fresh' := ?_, globs := ?_, exn := ?_, exn1 := fun a a' k h1 h2 => O.exn1 a a' k (hexn _ _ h1) (hexn _ _ h2)
+           exns := fun k hk => (O.exns k hk).carry (carry_add O _), strs := ?_, byt := ?_, bound := O.bound.carry (carry_add O _) }
   · rw [hl]
     refine { blocks := ?_, room := by rw [hpn]; omega, top := htop, low := so.low, fields := ?_, accu := hself, env := keep O.env
              stack := fun i h1 h2 => keep (O.stk h1 h2), globals := fun i hi => keep (O.glob hi) }
@@ -133,42 +158,79 @@ theorem alloc_new (O : Ok F W μ σ) {μ' : Store} {n : Nat} {tag : BitVec 8} {v
         | raw w => exact this
         | junk w => exact this
       · rw [List.mem_singleton.1 ha] at hi ⊢; rw [hsn.1] at hi
-        rw [new i hi]; exact keep (hv i hi)
-  · intro a o' h
+        obtain ⟨x, e, g⟩ := hv (by rw [List.mem_singleton.1 ha, hsn.2] at ht; exact ht) i hi
+        rw [new i hi, e]; exact keep g
+  · intro a o' h nx
     simp only [World.add] at h
     split at h
-    · next e => subst e; cases h; rw [hsn.1, hsn.2]; exact ⟨by simp [World.add], ht, ho⟩
-    · obtain ⟨m1, m2, m3⟩ := O.mem a o' h
+    · next e => subst e; cases h; rw [hsn.1, hsn.2]; exact ⟨by simp [World.add], ho nx⟩
+    · obtain ⟨m1, m2, m3⟩ := O.mem a o' h nx
       rw [(hs _ m1).1, (hs _ m1).2]
-      refine ⟨List.mem_append_left _ m1, m2, objOk_store (μ := μ) (fun l i e => hold l i (O.fresh a l (e ▸ h))) <| objOk_mono m3 fun i y hi hy => ⟨y, ?_, carry_add O y⟩⟩
+      refine ⟨List.mem_append_left _ m1, m2, objOk_store (μ := μ) (fun l k i e => hold l i (O.fresh a l k (e ▸ h))) <| objOk_mono m3 fun i y hi hy => ⟨y, ?_, carry_add O y⟩⟩
       have := inB _ m1
       rw [old _ (by rw [cell_nat (by omega)]; omega)]; exact hy
-  · intro a a' l h1 h2
+  · intro a a' o1 o2 l h1 h2 n1 n2
     simp only [World.add] at h1 h2
     split at h1
     · next e1 =>
       cases h1
       split at h2
       · next e2 => rw [e1, e2]
-      · have := O.fresh a' l h2; have := (hrec l rfl).1; omega
+      · have := O.fresh' a' _ l h2 n2; have := (hrec l n1).1; omega
     · split at h2
-      · cases h2; have := O.fresh a l h1; have := (hrec l rfl).1; omega
-      · exact O.inj a a' l h1 h2
-  · intro a l h
+      · cases h2; have := O.fresh' a _ l h1 n1; have := (hrec l n2).1; omega
+      · exact O.inj' a a' _ _ l h1 h2 n1 n2
+  · intro a o1 l h n1
     simp only [World.add] at h
     split at h
-    · cases h; have := hrec l rfl; omega
-    · have := O.fresh a l h; omega
+    · cases h; have := hrec l n1; omega
+    · have := O.fresh' a _ l h n1; omega
   · intro k w hw
     rw [hglob] at hw
     obtain ⟨hk, r⟩ := O.globs k w hw
     exact ⟨hk, r.carry (carry_add O _)⟩
+  · intro a k h
+    refine (O.exn a k (hexn a k h)).keep (fun x hx => old x (by omega)) fun b hb hn => ?_
+    simp only [World.add]; rw [if_neg (fun e => by subst e; omega)]; exact hn
+  · intro a s h
+    simp only [World.add] at h
+    split at h
+    · cases h; exact absurd rfl (hx.2 s)
+    · obtain ⟨st, pl⟩ := O.strs a s h
+      have l : a.toNat + 1 + strWords s ≤ σ.hp.toNat := by
+        rcases pl with h1 | h1
+        · have := inB _ h1
+          have sz : bsize σ a.toNat = strWords s := by unfold bsize; rw [A_of, st.hdr]; exact size16 st.small
+          omega
+        · omega
+      exact ⟨st.keep (old _ (by omega)) fun i hi => old _ (by rw [cell_nat (by omega)]; omega), pl.imp_left (List.mem_append_left _)⟩
+  · intro a l k h
+    simp only [World.add] at h
+    split at h
+    · next e => subst e; cases h; exact hb l k rfl
+    · have st := O.byt a l k h
+      have := inB _ st.place; rw [st.size.1] at this
+      exact st.keep (fun i => hold l i (O.fresh' a _ l h rfl)) (old _ (by omega)) (fun i hi => old _ (by rw [cell_nat (by omega)]; omega)) (List.mem_append_left _ st.place)
+
+/-- When the fields are values. -/
+theorem alloc_new (O : Ok F W μ σ) {μ' : Store} {n : Nat} {tag : BitVec 8} {v : Nat → Value} {o : Obj} (hn : n < 65536) (hr : σ.hp.toNat + n + 1 ≤ σ.limit.toNat)
+    (ht : TagOk o tag) (ht' : tag ≠ infixTag) (hv : ∀ i, i < n → G F W σ (v i)) (hrec : ∀ l k, o = .cell l k → l = μ.next ∧ μ.next < μ'.next)
+    (hx : ¬ o.still)
+    (hglob : μ'.globs = μ.globs) (hnext : μ.next ≤ μ'.next) (hold : ∀ l i, l < μ.next → μ'.cells l i = μ.cells l i)
+    (ho : ObjOk F (W.add σ.hp o) μ' (allocd σ n tag v).heap σ.hp n o) :
+    Ok F (W.add σ.hp o) μ' (allocd σ n tag v) := by
+  refine alloc_gen O (v := fun i => .val (v i)) hn hr ht' (fun _ i hi => ⟨_, rfl, hv i hi⟩) (fun l e => ?_) ⟨fun k e => ?_, fun s e => ?_⟩ hglob hnext hold (fun _ => ⟨ht, ho⟩) (fun l k e => ?_)
+  · cases o with
+    | cell l' k => cases e; exact hrec l k rfl
+    | bytes _ _ => exact absurd trivial hx
+    | _ => cases e
+  all_goals subst e; exact absurd trivial hx
 
 theorem alloc_ok (O : Ok F W μ σ) {n : Nat} {tag : BitVec 8} {v : Nat → Value} {o : Obj} (hn : n < 65536) (hr : σ.hp.toNat + n + 1 ≤ σ.limit.toNat)
-    (ht : scanned tag) (ht' : tag ≠ infixTag) (hv : ∀ i, i < n → G F W σ (v i)) (hrec : (∀ l, o ≠ .cell l) ∧ ∀ t vs, o ≠ .data t vs)
+    (ht : scanned tag) (ht' : tag ≠ infixTag) (hv : ∀ i, i < n → G F W σ (v i)) (hrec : (∀ l k, o ≠ .cell l k) ∧ (∀ t vs, o ≠ .data t vs) ∧ ¬ o.still)
     (ho : ObjOk F (W.add σ.hp o) μ (allocd σ n tag v).heap σ.hp n o) :
     Ok F (W.add σ.hp o) μ (allocd σ n tag v) :=
-  alloc_new O hn hr ⟨ht, fun t vs e => absurd e (hrec.2 t vs)⟩ ht' hv (fun l e => absurd e (hrec.1 l)) rfl (Nat.le_refl _) (fun _ _ _ => rfl) ho
+  alloc_new O hn hr ⟨ht, fun t vs e => absurd e (hrec.2.1 t vs)⟩ ht' hv (fun l k e => absurd e (hrec.1 l k)) hrec.2.2 rfl (Nat.le_refl _) (fun _ _ _ => rfl) ho
 
 /-- Fields of different blocks are different words. -/
 theorem Ok.cell_ne (O : Ok F W μ σ) {a b : BitVec 18} (ha : a.toNat ∈ W.B) (hb : b.toNat ∈ W.B) {i j : Nat} (hi : i < bsize σ a.toNat) (hj : j < bsize σ b.toNat)
@@ -181,16 +243,17 @@ theorem Ok.cell_ne (O : Ok F W μ σ) {a b : BitVec 18} (ha : a.toNat ∈ W.B) (
   · have := O.snd.blocks.apart ha hb e; omega
 
 /-- **A write** to field `i` of block `a`: the store may change with it, as long as `a`'s own meaning is right (`ho`). -/
-theorem write_ok (O : Ok F W μ σ) {a : BitVec 18} {i : Nat} {x y : Value} {μ' : Store} (ha : a.toNat ∈ W.B) (hs : scanned (btag σ a.toNat))
-    (hi : i < bsize σ a.toNat) (hx : σ.heap (cellAt a i) = .val x) (hy : G F W σ y)
-    (hh : τ.heap = lay σ.heap (cellAt a i) 1 fun _ => .val y) (hp : τ.hp = σ.hp) (l : τ.limit = σ.limit) (g : τ.globals = σ.globals)
+theorem write_gen (O : Ok F W μ σ) {a : BitVec 18} {i : Nat} {x y : Cell} {μ' : Store} (ha : a.toNat ∈ W.B) (hstr : ∀ s, W.obj a ≠ some (.str s))
+    (hi : i < bsize σ a.toNat) (hx : σ.heap (cellAt a i) = x) (nx : ∀ n t, x ≠ .hdr n t) (ny : ∀ n t, y ≠ .hdr n t) (hy : scanned (btag σ a.toNat) → ∃ v, y = .val v ∧ G F W σ v)
+    (hh : τ.heap = lay σ.heap (cellAt a i) 1 fun _ => y) (hp : τ.hp = σ.hp) (l : τ.limit = σ.limit) (g : τ.globals = σ.globals)
     (ga : G F W σ τ.accu) (ge : G F W σ τ.env) (gs : ∀ i, τ.sp.toNat ≤ i → i < 2 ^ 15 - 1 → G F W σ (τ.stack (BitVec.ofNat 15 i)))
     (hglob : μ'.globs = μ.globs) (hnext : μ'.next = μ.next)
-    (ho : ∀ b o, W.obj b = some o → (b ≠ a → ObjOk F W μ τ.heap b (bsize σ b.toNat) o) → ObjOk F W μ' τ.heap b (bsize σ b.toNat) o) :
+    (ho : ∀ b o, W.obj b = some o → ¬ o.still → (b ≠ a → ObjOk F W μ τ.heap b (bsize σ b.toNat) o) → ObjOk F W μ' τ.heap b (bsize σ b.toNat) o)
+    (hb : ∀ b l n, W.obj b = some (.bytes l n) → (b ≠ a → BytesOk W μ τ.heap b l n) → BytesOk W μ' τ.heap b l n) :
     Ok F W μ' τ := by
   have so := O.snd
   have h1 := O.inHalf ha; have htop := so.top
-  have val : ∀ z, τ.heap z = if z = cellAt a i then .val y else σ.heap z := by
+  have val : ∀ z, τ.heap z = if z = cellAt a i then y else σ.heap z := by
     intro z; rw [hh]; unfold lay
     by_cases e : z = cellAt a i
     · subst e; simp
@@ -216,19 +279,31 @@ theorem write_ok (O : Ok F W μ σ) {a : BitVec 18} {i : Nat} {x y : Value} {μ'
     good_keep (fun _ h => h) (fun b hb => (hsz b hb).1) (fun b _ g1 g2 g3 => by
       by_cases e : b = cellAt a i
       · -- the old field was no header, and the new one is none
-        have o1 : base σ b = b.toNat ∧ inner σ b = 0 := by unfold base inner; rw [e, hx]; exact ⟨rfl, rfl⟩
-        have n1 : base τ b = b.toNat ∧ inner τ b = 0 := by unfold base inner; rw [val, if_pos e]; exact ⟨rfl, rfl⟩
+        have pl : ∀ (s : Spec) (c : Cell), s.heap b = c → (∀ n t, c ≠ .hdr n t) → base s b = b.toNat ∧ inner s b = 0 := by
+          intro s c h1 h2; unfold base inner; rw [h1]; cases c with
+          | hdr n t => exact absurd rfl (h2 n t)
+          | _ => exact ⟨rfl, rfl⟩
+        have o1 := pl σ x (by rw [e]; exact hx) nx
+        have n1 := pl τ y (by rw [val, if_pos e]) ny
         rw [o1.1, o1.2, n1.1, n1.2]; exact ⟨rfl, rfl⟩
       · have : τ.heap b = σ.heap b := by rw [val, if_neg e]
         unfold base inner; rw [this]; exact ⟨rfl, rfl⟩) hw
-  refine { fit := by have := O.fit; unfold Mem.Fit at *; rw [l]; exact this, snd := ?_, mem := ?_, inj := O.inj, fresh := fun a l h => by rw [hnext]; exact O.fresh a l h, globs := ?_ }
+  refine { fit := by have := O.fit; unfold Mem.Fit at *; rw [l]; exact this, snd := ?_, mem' := ?_, inj' := O.inj', fresh' := fun a o l h n => by rw [hnext]; exact O.fresh' a o l h n, globs := ?_, exn1 := O.exn1, exns := by rw [g]; exact O.exns
+           exn := fun b k h => (O.exn b k h).keep (fun x hx => by
+             rw [val, if_neg]; rintro rfl; have h3 := (fit_halves O.fit).2.2; rw [cell_nat (by omega)] at hx; omega) fun _ _ h => h
+           strs := fun b s h => ?_, byt := fun b l' n h => hb b l' n h fun ne => ?_, bound := by rw [g]; exact O.bound }
   · rw [hl]
     refine { blocks := by rw [hp]; exact Blocks.sub so.blocks hdrs, room := by rw [hp]; exact so.room, top := so.top, low := so.low, fields := ?_
              accu := keep ga, env := keep ge, stack := fun i h1 h2 => keep (gs i h1 h2), globals := fun i hi => by rw [g]; exact keep (O.glob hi) }
     intro b hb ht j hj
     rw [(hsz b hb).2] at ht; rw [(hsz b hb).1] at hj
     rw [val]; split
-    · exact keep hy
+    · next e =>
+      rw [show A (b + 1 + j) = cellAt (A b) j by have := O.inHalf hb; rw [← cell_A, A_toNat (by omega)]] at e
+      have hb' : (A b).toNat = b := by have := O.inHalf hb; exact A_toNat (by omega)
+      have ea := (O.cell_ne (a := A b) (b := a) (by rw [hb']; exact hb) ha (by rw [hb']; exact hj) hi e).1
+      obtain ⟨v, rfl, g⟩ := hy (by rw [← ea, hb']; exact ht)
+      exact keep g
     · have := so.fields b hb ht j hj
       generalize σ.heap (A (b + 1 + j)) = c at this ⊢
       cases c with
@@ -236,13 +311,50 @@ theorem write_ok (O : Ok F W μ σ) {a : BitVec 18} {i : Nat} {x y : Value} {μ'
       | hdr n t => exact this
       | raw w => exact this
       | junk w => exact this
-  · intro b o hb
-    obtain ⟨m1, m2, m3⟩ := O.mem b o hb
+  · intro b o hb nx
+    obtain ⟨m1, m2, m3⟩ := O.mem b o hb nx
     rw [(hsz _ m1).1, (hsz _ m1).2]
-    refine ⟨m1, m2, ho b o hb fun ne => objOk_mono m3 fun j z hj hz => ⟨z, ?_, .refl _ _⟩⟩
+    refine ⟨m1, m2, ho b o hb nx fun ne => objOk_mono m3 fun j z hj hz => ⟨z, ?_, .refl _ _⟩⟩
     rw [val, if_neg]; · exact hz
     intro e; exact ne (O.cell_ne m1 ha hj hi e).1
   · intro k w hw; rw [hglob] at hw; rw [g]; exact O.globs k w hw
+  · -- a string's words are where they were: `a` is none
+    obtain ⟨st, pl⟩ := O.strs b s h
+    have h3 := (fit_halves O.fit).2.2
+    have sz := st.size.1
+    have out : ∀ j, j < strWords s → cellAt b j ≠ cellAt a i := fun j hj e => by
+      rcases pl with pl | pl
+      · have := (O.cell_ne pl ha (by rw [sz]; exact hj) hi e).1; subst this; exact hstr s h
+      · have := congrArg BitVec.toNat e; rw [cell_nat (by omega), cell_nat (by omega)] at this; omega
+    refine ⟨st.keep ?_ fun j hj => by rw [val, if_neg (out j hj)], pl⟩
+    rw [val, if_neg]; intro e; have := st.hdr; rw [e, hx] at this; exact nx _ _ this
+  · have st := O.byt b l' n h
+    have sz := st.size.1
+    refine st.keep (fun _ => rfl) ?_ (fun j hj => ?_) st.place
+    · rw [val, if_neg]; intro e; obtain ⟨s, _, g, _⟩ := st.text; have := g.hdr; rw [e, hx] at this; exact nx _ _ this
+    · rw [val, if_neg]; intro e; exact ne (O.cell_ne st.place ha (by rw [sz]; exact hj) hi e).1
+
+/-- Bytes are not changed by a write to a record or an array. -/
+theorem Ok.set_apart (O : Ok F W μ σ) {b : BitVec 18} {l i : Nat} {k : Option Nat} {v : Val} (ob : W.obj b = some (.cell l k)) :
+    ∀ b' l' n j, W.obj b' = some (.bytes l' n) → (μ.set l i v).cells l' j = μ.cells l' j := by
+  intro b' l' n j h
+  simp only [Store.set]; rw [if_neg]
+  rintro ⟨rfl, _⟩
+  have := O.inj' b' b _ _ l' h ob rfl rfl; subst this; rw [h] at ob; cases ob
+
+/-- A field that is a value, of a record or an array. -/
+theorem write_ok (O : Ok F W μ σ) {a : BitVec 18} {i : Nat} {x y : Value} {μ' : Store} (ha : a.toNat ∈ W.B) (hs : scanned (btag σ a.toNat))
+    (hi : i < bsize σ a.toNat) (hx : σ.heap (cellAt a i) = .val x) (hy : G F W σ y)
+    (hh : τ.heap = lay σ.heap (cellAt a i) 1 fun _ => .val y) (hp : τ.hp = σ.hp) (l : τ.limit = σ.limit) (g : τ.globals = σ.globals)
+    (ga : G F W σ τ.accu) (ge : G F W σ τ.env) (gs : ∀ i, τ.sp.toNat ≤ i → i < 2 ^ 15 - 1 → G F W σ (τ.stack (BitVec.ofNat 15 i)))
+    (hglob : μ'.globs = μ.globs) (hnext : μ'.next = μ.next) (hcells : ∀ b l' n j, W.obj b = some (.bytes l' n) → μ'.cells l' j = μ.cells l' j)
+    (ho : ∀ b o, W.obj b = some o → ¬ o.still → (b ≠ a → ObjOk F W μ τ.heap b (bsize σ b.toNat) o) → ObjOk F W μ' τ.heap b (bsize σ b.toNat) o) :
+    Ok F W μ' τ := by
+  refine write_gen O ha (fun s h => ?_) hi hx (fun _ _ h => by cases h) (fun _ _ h => by cases h) (fun _ => ⟨y, rfl, hy⟩) hh hp l g ga ge gs hglob hnext ho fun b l' n h k => ?_
+  · have := (O.strs a s h).at_.size.2; rw [this] at hs; exact absurd hs (by decide)
+  · have ne : b ≠ a := fun e => by subst e; rw [(O.byt b l' n h).size.2] at hs; exact absurd hs (by decide)
+    have k := k ne
+    exact k.keep (fun j => hcells b l' n j h) rfl (fun _ _ => rfl) k.place
 
 /-! ### The registers, once more -/
 

@@ -11,27 +11,13 @@ variable {F : Mem} {σ τ : Spec} {W W' W0 : World} {σ0 : Spec} {μ : Store} {P
 
 /-! ### Match_failure -/
 
-/-- MAKEBLOCK2 0, with the exception in the accumulator and 0 on the stack: then the machine is at the RAISE. -/
-theorem raise_run {c : Nat} (h1 : F.get c = some (word (64 : Nat))) (h2 : F.get (c + 1) = some (word (0 : Nat))) (h3 : F.get (c + 2) = some (word (91 : Nat))) (fit : F.Fit σ) (rm : Room σ) (hs : σ.sp.toNat < 2 ^ 15 - 1)
-    (pc : σ.pc = loc c) (ha : σ.accu = σ.globals 7) (ht : σ.stack σ.sp = .int 0) (room : ¬ σ.hp.toNat + 2 + 1 > σ.limit.toNat) : ∃ u, Step F σ (.next u) ∧ Failed F u := by
-  have run := block_run (σ := σ) (n := 2) (tag := 0) (c := c) (by omega) (by omega) (by omega) (.inl ⟨by omega, rfl, h1, h2⟩) pc
-  rw [if_neg room] at run
-  have hlim : σ.limit.toNat < 2 ^ 18 := by have := F.fits; obtain ⟨_, h⟩ := fit; omega
-  refine ⟨_, run, c + 2, σ.hp, rfl, h3, rfl, ?_, ?_, ?_, ?_⟩
-  · have := lay_nat σ.heap σ.hp (2 + 1) (fun i => if i = 0 then Cell.hdr (BitVec.ofNat 16 2) (BitVec.ofNat 8 0) else .val (σ.item (i - 1))) (i := 0) (by omega) (by omega)
-    rw [show A (σ.hp.toNat + 0) = σ.hp from A_of _] at this; exact this
-  · have := new_cell (σ := σ) (n := 2) (tag := BitVec.ofNat 8 0) (v := σ.item) (i := 0) (by omega) (by omega)
-    exact this.trans (congrArg Cell.val ha)
-  · have := new_cell (σ := σ) (n := 2) (tag := BitVec.ofNat 8 0) (v := σ.item) (i := 1) (by omega) (by omega)
-    refine this.trans (congrArg Cell.val ?_)
-    show σ.stack (σ.sp + BitVec.ofNat 15 0) = _
-    rw [show σ.sp + BitVec.ofNat 15 0 = σ.sp from by simp]; exact ht
-  · have rm : 256 ≤ σ.sp.toNat := rm
-    show 256 ≤ (σ.sp + BitVec.ofNat 15 1).toNat
-    rw [add_nat (by omega)]; omega
+/-- RAISE. -/
+theorem raise_step {c : Nat} (h : F.get c = some (word (91 : Nat))) : Step F (σ.at c) (Spec.raise { σ.at c with pc := (σ.at c).pc + 1 }) := (step_loc h (op := .raise) rfl)
+theorem raise_here {n : Nat} {c : Nat} {v : Val} (h : F.get c = some (word (91 : Nat))) (kp : Kept n W0 σ0 W σ) (rm : Room σ) (r : VR W v σ.accu) (O : Ok F W μ σ) : Raised F W0 σ0 σ0.sp.toNat v μ (σ.at c) :=
+  Raised.now kp (raise_step h) rm r (O.regs rfl rfl rfl rfl O.accu O.env fun i a b => O.stk a b) rfl (by have := kp.sp; show σ.sp.toNat ≤ _; omega) rfl
 
 theorem failure_ok {s : St} (w : WF s) (ag : AgreeH F (matchFailure s) s.fz (matchFailure s).fz) {x : Spec} (hx : At s x σ) (O : Ok F W μ σ) (hs : σ.sp.toNat < 2 ^ 15 - 1)
-    (D : ∀ j y, k ≤ j → Failed F y → Must F P j y) : Must F P k x := by
+    (D : ∀ j y, k ≤ j → Raised F W σ σ.sp.toNat .noMatch μ y → Must F P j y) : Must F P k x := by
   have x1 : Ext s (((s.emit 103).emit 0)) := const_ext w 0
   have x2 : Ext (((s.emit 103).emit 0)) (((s.emit 103).emit 0).emit 9) := (push_ext x1.wf).1
   have x3 : Ext (((s.emit 103).emit 0).emit 9) (((((s.emit 103).emit 0).emit 9).emit 53).emit 7) := global_ext x2.wf 7
@@ -54,6 +40,9 @@ theorem failure_ok {s : St} (w : WF s) (ag : AgreeH F (matchFailure s) s.fz (mat
   have q1 : υ.accu = υ.globals 7 := by rw [← hυ]; rfl
   have q2 : υ.stack υ.sp = .int 0 := by rw [← hυ]; exact top
   have q3 : υ.sp.toNat = σ.sp.toNat - 1 := by rw [← hυ]; exact p1
+  have kυ : Kept 1 W σ W υ := by
+    have := Kept.push (W := W) (σ := { σ with accu := .int 0 }) (by exact p)
+    rw [← hυ]; exact ⟨this.sp, this.extra, this.env, this.stack, this.trap⟩
   clear hυ
   have pe : (matchFailure s).pending = ((((s.emit 103).emit 0).emit 9).emit 53 |>.emit 7).pending := by simp [matchFailure]
   have ax := a3.line x3.wf pe
@@ -63,27 +52,11 @@ theorem failure_ok {s : St} (w : WF s) (ag : AgreeH F (matchFailure s) s.fz (mat
   have g2 : F.get (((((s.emit 103).emit 0).emit 9).emit 53 |>.emit 7).cp + 1) = some (word (0 : Nat)) := by rw [ax _ (by omega) (by omega), B.1.same _ (by omega), A.2.2]; rfl
   have g3 : F.get (((((s.emit 103).emit 0).emit 9).emit 53 |>.emit 7).cp + 2) = some (word (91 : Nat)) := by rw [ax _ (by omega) (by omega), ← ca, B.2]
   generalize ((((s.emit 103).emit 0).emit 9).emit 53 |>.emit 7).cp = c at *
-  by_cases full : υ.hp.toNat + 2 + 1 > υ.limit.toNat
-  · have run := block_run (σ := υ.at c) (n := 2) (tag := 0) (c := c) (by omega) (by omega) (by omega) (.inl ⟨by omega, rfl, g1, g2⟩) rfl
-    rw [if_pos (by exact full)] at run
-    have O3 := O2.at c
-    have key : ∀ s' L, Moved (υ.at c) s' (F.half (υ.at c)) (F.to (υ.at c)) L → s'.step F.code ≠ .heapFull → ∃ u, Step F s' (.next u) ∧ Failed F u := fun s' L M nf => by
-      have hsp : s'.sp = υ.sp := M.sp
-      have f' := (fit_other (σ' := s') O3.fit M.limit).1
-      have pc' : s'.pc = loc c := M.pc
-      refine raise_run g1 g2 g3 f' (by show 256 ≤ s'.sp.toNat; rw [hsp]; exact rm4) (by rw [hsp]; omega) pc' ?_ ?_ fun h => nf ?_
-      · have := M.globals 7 (by omega)
-        rw [M.accu]; refine Eq.trans ?_ this.symm; exact congrArg _ q1
-      · have := M.stack υ.sp.toNat (Nat.le_refl _) (by omega)
-        rw [show BitVec.ofNat 15 υ.sp.toNat = υ.sp from slot_of υ.sp] at this
-        rw [hsp, this, show (υ.at c).stack υ.sp = .int 0 from q2]; rfl
-      · have run := block_run (σ := s') (n := 2) (tag := 0) (c := c) (by omega) (by omega) (by omega) (.inl ⟨by omega, rfl, g1, g2⟩) pc'
-        rw [if_pos h] at run; exact run.2
-    refine .gc run O3.fit ⟨_, O3.snd⟩ (fun s' L M h => (key s' L M h).imp fun _ h => h.1) fun s' L u M h st => ?_
-    obtain ⟨u', st', m⟩ := key s' L M h
-    have := st.2.symm.trans st'.2; cases this; exact D _ _ (by omega) m
-  · obtain ⟨u, st, f⟩ := raise_run (σ := υ.at c) g1 g2 g3 (O2.at c).fit rm4 (by show υ.sp.toNat < _; omega) rfl q1 q2 full
-    exact .step st (D _ _ (by omega) f)
+  refine block_ok (σ := υ.at c) (W0 := W) (σ0 := σ) (vs := [.int 0]) (v0 := .exn 7) (tag := 0) (v := .noMatch) (by simp) (by omega) (.inl ⟨by simp, rfl, g1, g2⟩) (O2.at c) (by show VR W _ υ.accu; rw [q1]; exact O2.exns 7 (by omega))
+    (fun i v hv => ?_) (.inl ⟨rfl, rfl, rfl⟩) ⟨kυ.sp, kυ.extra, kυ.env, kυ.stack, kυ.trap⟩ (by omega) rfl fun j W' τ hj O4 r k0 => D _ _ (by omega) (raise_here g3 k0 (by have := k0.sp; have rm : 256 ≤ σ.sp.toNat := rm; show 256 ≤ _; omega) r O4)
+  cases i with
+  | zero => cases hv; show υ.stack (slot (υ.sp.toNat + 0)) = _; rw [Nat.add_zero, slot_of]; exact q2
+  | succ i => simp at hv
 
 /-! ### The code of an arm -/
 
@@ -111,8 +84,14 @@ theorem Items.pull {t u : St} {a a' : Nat} {Y : Nat → Prop} (h : Items F Γ t 
   obtain ⟨l', e, r⟩ := x.new; exact h it (by rw [e]; exact List.mem_append_right _ hi) (by omega)
 
 /-- How the code of a `match` leaves an arm: at `fin`, with the scrutinee still on the stack; or it has returned from the function. -/
-def Out (F : Mem) (fin : Nat) (tl : Bool) (K : Val → Store → Spec → Prop) (W0 : World) (σ0 : Spec) (v : Val) (μ : Store) (y : Spec) : Prop :=
-  (∃ W' τ, y = τ.at fin ∧ Room τ ∧ VR W' v τ.accu ∧ Kept 0 W0 σ0 W' τ ∧ Ok F W' μ τ) ∨ (tl = true ∧ K v μ y)
+def Out (F : Mem) (fin : Nat) (tl : Bool) (K : Ans → Store → Spec → Prop) (W0 : World) (σ0 : Spec) (a : Ans) (μ : Store) (y : Spec) : Prop :=
+  (match a with
+  | .exn v => Raised F W0 σ0 σ0.sp.toNat v μ y
+  | .ret v => ∃ W' τ, y = τ.at fin ∧ Room τ ∧ VR W' v τ.accu ∧ Kept 0 W0 σ0 W' τ ∧ Ok F W' μ τ) ∨ (tl = true ∧ K a μ y)
+theorem Out.up {fin : Nat} {tl tl' : Bool} {K : Ans → Store → Spec → Prop} {s : St} {n : Nat} (kp : Kept n W0 σ0 W σ) (l : tl' = true → tl = true := by first | exact id | nofun) :
+    ∀ v μ y, Fin F tl' K s W σ (.exn v) μ y → Out F fin tl K W0 σ0 (.exn v) μ y
+  | _, _, _, .inl h => .inl (Raised.kept h kp)
+  | _, _, _, .inr h => .inr ⟨l h.1, h.2⟩
 
 theorem popAny_ok {s : St} (w : WF s) (n : Nat) (ag : AgreeH F (popAny n s) s.fz (popAny n s).cp) {x : Spec} (hx : At s x σ) (O : Ok F W μ σ) (kp : Kept n W0 σ0 W σ) (hl : σ0.sp.toNat < 2 ^ 15)
     (g : ∀ j τ, k ≤ j → Room τ → Kept 0 W0 σ0 W τ → Ok F W μ τ → τ.accu = σ.accu → Must F P j (τ.at (popAny n s).cp)) : Must F P k x := by
@@ -147,11 +126,11 @@ theorem body_parts {su s3 : St} {n : Nat} (w3 : WF s3) (x3 : Ext su s3) (h : Set
 /-- The body of an arm, once its variables are bound; then they are popped, and a branch to the end. -/
 theorem body_run {b : Expr} (hb : Correct F ap N b) {cap env2 : List String} {tl : Bool} {su s3 : St} {n fin : Nat} (h : comp Γ cap tl env2 b su = some s3) (w : WF su)
     (ag : Settled F ((popAny n s3).br 84) su.fz ((popAny n s3).br 84).fz (· = (popAny n s3).cp + 1)) (g2 : F.get ((popAny n s3).cp + 1) = some (word ((fin : Int) - ((popAny n s3).cp + 1 : Nat)))) (it : Items F Γ s3 su.fz)
-    {x : Spec} {ρ : Locals} {K : Val → Store → Spec → Prop} (hx : At su x σ) (O : Ok F W μ σ) (E : EnvOk W σ env2 cap ρ (Uses b)) (T : TailOk F tl K env2 W σ) (kp : Kept n W0 σ0 W σ) (hl : σ0.sp.toNat < 2 ^ 15)
+    {x : Spec} {ρ : Locals} {K : Ans → Store → Spec → Prop} (hx : At su x σ) (O : Ok F W μ σ) (E : EnvOk W σ env2 cap ρ (Uses b)) (T : TailOk F tl K env2 W σ) (kp : Kept n W0 σ0 W σ) (hl : σ0.sp.toNat < 2 ^ 15)
     (D : Ends F P N (Out F fin tl K W0 σ0) k (evalE ap N Γ b ρ μ)) : Must F P k x := by
   have x3 := comp_ext b h w
   obtain ⟨a1, a2, g1⟩ := body_parts x3.wf x3 ag
-  refine hb Γ cap tl env2 su s3 h w a1 it W x σ ρ μ k P K hx O E T (D.ret.bind fun v μ' j y hj hy D => ?_)
+  refine hb Γ cap tl env2 su s3 h w a1 it W x σ ρ μ k P K hx O E T (D.ret.bind (fun v μ' j y hj hy D => ?_) (Out.up kp))
   rcases hy with ⟨W1, τ, hy, rv, kq, O1⟩ | h
   · refine popAny_ok x3.wf n a2 hy O1 (kp.trans kq) hl fun j2 υ hj2 rm kr O2 ea => ?_
     refine .step (branch_step (t := fin) g1 g2) (D _ _ (by omega) (.inl ⟨W1, υ, rfl, rm, by rw [ea]; exact rv, kr, O2⟩))
@@ -161,7 +140,7 @@ theorem body_run {b : Expr} (hb : Correct F ap N b) {cap env2 : List String} {tl
 theorem guard_run {g b : Expr} (hg : Correct F ap N g) (hb : Correct F ap N b) {cap env2 : List String} {tl : Bool} {s2 s3 s4 q : St} {n fin : Nat} (h3 : comp Γ cap false env2 g s2 = some s3) (h4 : comp Γ cap tl env2 b (s3.br 86) = some s4) (w : WF s2)
     (ag : Settled F ((popAny n s4).br 84) s2.fz ((popAny n s4).br 84).fz fun w => w = (popAny n s4).cp + 1 ∨ w = s3.cp + 1) (g2 : F.get ((popAny n s4).cp + 1) = some (word ((fin : Int) - ((popAny n s4).cp + 1 : Nat))))
     (g3 : F.get (s3.cp + 1) = some (word ((q.cp : Int) - (s3.cp + 1 : Nat)))) (wq : WF q) (tq : q.tent = none) (aq : AgreeH F (popAny n q) q.fz (popAny n q).cp) (it : Items F Γ s4 s2.fz)
-    {x : Spec} {ρ : Locals} {K : Val → Store → Spec → Prop} (hx : At s2 x σ) (O : Ok F W μ σ) (E : EnvOk W σ env2 cap ρ fun x => Uses g x ∨ Uses b x) (T : TailOk F tl K env2 W σ) (kp : Kept n W0 σ0 W σ) (hl : σ0.sp.toNat < 2 ^ 15)
+    {x : Spec} {ρ : Locals} {K : Ans → Store → Spec → Prop} (hx : At s2 x σ) (O : Ok F W μ σ) (E : EnvOk W σ env2 cap ρ fun x => Uses g x ∨ Uses b x) (T : TailOk F tl K env2 W σ) (kp : Kept n W0 σ0 W σ) (hl : σ0.sp.toNat < 2 ^ 15)
     {rest : Store → Res} (D : Ends F P N (Out F fin tl K W0 σ0) k ((evalE ap N Γ g ρ μ).bind fun c μ => match c with | .bool true => evalE ap N Γ b ρ μ | .bool false => rest μ | _ => .wrong))
     (next : ∀ W' τ μ' j, k ≤ j → Room τ → Kept 0 W0 σ0 W' τ → Ok F W' μ' τ → Ends F P N (Out F fin tl K W0 σ0) j (rest μ') → Must F P j (τ.at (popAny n q).cp)) : Must F P k x := by
   have x3 := comp_ext g h3 w
@@ -179,7 +158,7 @@ theorem guard_run {g b : Expr} (hg : Correct F ap N g) (hb : Correct F ap N b) {
   have g1 : F.get s3.cp = some (word (86 : Nat)) := by
     rw [s3a _ (by omega) (by omega) (fun it hi => by rw [br_pending] at hi; have := hol it hi; omega) (by omega), B.2]
   have s4a : Settled F ((popAny n s4).br 84) (s3.br 86).fz ((popAny n s4).br 84).fz (· = (popAny n s4).cp + 1) := fun z h1 h2 h3 h4 => ag z (by omega) h2 h3 (by omega)
-  refine hg Γ cap false env2 s2 s3 h3 w a3 ((it.left x4).left B.1.ext) W x σ ρ μ k P K hx O (E.sub fun x h => .inl h) .no (D.bind fun c μ1 j y hj hy D => ?_)
+  refine hg Γ cap false env2 s2 s3 h3 w a3 ((it.left x4).left B.1.ext) W x σ ρ μ k P K hx O (E.sub fun x h => .inl h) .no (D.bind (fun c μ1 j y hj hy D => ?_) (Out.up kp))
   rcases hy with ⟨W1, τ, hy, rv, kq, O1⟩ | ⟨h, _⟩
   case inr => cases h
   refine Must.settle x3.wf hy s3w fun j2 hj2 rm => ?_
@@ -189,6 +168,10 @@ theorem guard_run {g b : Expr} (hg : Correct F ap N g) (hb : Correct F ap N b) {
   | clo _ _ _ _ _ => exact D.elim
   | pap _ _ _ _ _ _ => exact D.elim
   | block _ _ => exact D.elim
+  | exn _ => exact D.elim
+  | str _ => exact D.elim
+  | arr _ _ => exact D.elim
+  | bytes _ _ => exact D.elim
   | bool c =>
     refine .step (ifnot_step g1 g3 c rv) ?_
     cases c with
@@ -199,8 +182,11 @@ theorem guard_run {g b : Expr} (hg : Correct F ap N g) (hb : Correct F ap N b) {
       simp only [Bool.false_eq_true, if_false]
       exact popAny_ok wq n aq ((at_none tq).2 ⟨rfl, rm⟩) O1 (kp.trans kq) hl fun j3 υ hj3 rm3 kr O3 _ => next W1 υ μ1 j3 (by omega) rm3 kr O3 (D.later (by omega))
 
-theorem Out.after {fin : Nat} {tl : Bool} {K : Val → Store → Spec → Prop} {r : Res} (kp : Kept 0 W0 σ0 W σ) (D : Ends F P N (Out F fin tl K W0 σ0) k r) : Ends F P N (Out F fin tl K W σ) k r :=
-  D.imp fun v μ y h => h.imp_left fun ⟨W', τ, e, rm, r, kq, O⟩ => ⟨W', τ, e, rm, r, kp.trans kq, O⟩
+theorem Out.after {fin : Nat} {tl : Bool} {K : Ans → Store → Spec → Prop} {r : Res} (kp : Kept 0 W0 σ0 W σ) (D : Ends F P N (Out F fin tl K W0 σ0) k r) : Ends F P N (Out F fin tl K W σ) k r :=
+  D.imp fun a μ y h => by
+    cases a with
+    | exn v => exact h.imp_left fun h => Raised.kept h kp
+    | ret v => exact h.imp_left fun ⟨W', τ, e, rm, r, kq, O⟩ => ⟨W', τ, e, rm, r, kp.trans kq, O⟩
 
 /-! ### One arm after another -/
 
@@ -217,7 +203,7 @@ def ArmsOk (F : Mem) (ap : Val → List Val → Store → Res) (N : Nat) (arms :
   ∀ a, a ∈ arms → (∀ g, a.2.1 = some g → Correct F ap N g) ∧ Correct F ap N a.2.2
 
 /-- comp_match_chain. -/
-theorem chain_ok {cap env : List String} {tl : Bool} {fin : Nat} {K : Val → Store → Spec → Prop} (he : 0 < env.length) : ∀ {arms : List (Pat × Option Expr × Expr)} {ends ends' : List Nat} {s t : St}, ArmsOk F ap N arms →
+theorem chain_ok {cap env : List String} {tl : Bool} {fin : Nat} {K : Ans → Store → Spec → Prop} (he : 0 < env.length) : ∀ {arms : List (Pat × Option Expr × Expr)} {ends ends' : List Nat} {s t : St}, ArmsOk F ap N arms →
     compChain Γ cap tl env arms ends s = some (t, ends') → WF s → (∀ a, a ∈ ends → a < s.fz) → Settled F t s.fz t.fz (· ∈ ends') → Items F Γ t s.fz → (∀ a, a ∈ ends' → s.fz ≤ a → (∀ it, it ∈ t.pending → it.pos ≠ a) → F.get a = some (word ((fin : Int) - a))) →
     ∀ {W : World} {σ x : Spec} {μ : Store} {k : Nat} {P : Nat → Spec → Prop} {ρ : Locals} {v : Val}, At s x σ → Ok F W μ σ → VR W v (σ.stack (slot σ.sp.toNat)) → EnvOk W σ env cap ρ (UsesArms arms) → TailOk F tl K env W σ →
     Ends F P N (Out F fin tl K W σ) k (evalArms ap N Γ arms v ρ μ) → Must F P k x
@@ -225,7 +211,7 @@ theorem chain_ok {cap env : List String} {tl : Bool} {fin : Nat} {K : Val → St
     simp only [compChain] at h; cases h
     simp only [evalArms] at D
     have hl := E.len
-    exact failure_ok w (ag.whole fun z h1 h2 hm => by have := old z hm; omega) hx O (by omega) D
+    exact failure_ok w (ag.whole fun z h1 h2 hm => by have := old z hm; omega) hx O (by omega) fun j y hj h => D j y hj (.inl h)
   | (p, none, b) :: r, ends, ends', s, t, H, h, w, old, ag, it, hf, W, σ, x, μ, k, P, ρ, v, hx, O, tp, E, T, D => by
     simp only [compChain, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
     obtain ⟨⟨s1, fails⟩, h1, ⟨env2, n, s2⟩, h2, s3, h3, h4⟩ := h
@@ -467,8 +453,8 @@ structure Ends' (F : Mem) (place : Option Nat → Nat) (l' : Loose) (pd : List I
 theorem Ends'.right {place : Option Nat → Nat} {l' : Loose} {pd : List Item} {failed fin a a' : Nat} {o : Prop} (h : Ends' F place l' pd failed fin a o) (l : a ≤ a') : Ends' F place l' pd failed fin a' o :=
   ⟨fun x hx g => h.ends x hx (by omega), fun q hq g => h.pend q hq (by omega), h.labels, h.opens⟩
 
-theorem switch_arms {cap env : List String} {tl : Bool} {fin failed c b j : Nat} {K : Val → Store → Spec → Prop} {pats : List Pat} {isOpen : Prop} {place : Option Nat → Nat} (he : 0 < env.length)
-    (hno : isOpen → ∀ {W : World} {σ : Spec} {μ : Store} {k : Nat} {P : Nat → Spec → Prop}, Room σ → Ok F W μ σ → σ.sp.toNat < 2 ^ 15 - 1 → (∀ j y, k ≤ j → Failed F y → Must F P j y) → Must F P k (σ.at (place none))) :
+theorem switch_arms {cap env : List String} {tl : Bool} {fin failed c b j : Nat} {K : Ans → Store → Spec → Prop} {pats : List Pat} {isOpen : Prop} {place : Option Nat → Nat} (he : 0 < env.length)
+    (hno : isOpen → ∀ {W : World} {σ : Spec} {μ : Store} {k : Nat} {P : Nat → Spec → Prop}, Room σ → Ok F W μ σ → σ.sp.toNat < 2 ^ 15 - 1 → (∀ j y, k ≤ j → Raised F W σ σ.sp.toNat .noMatch μ y → Must F P j y) → Must F P k (σ.at (place none))) :
     ∀ {arms : List (Pat × Option Expr × Expr)} {i : Nat} {l l' : Loose} {s t : St}, ArmsOk F ap N arms → (∀ a, a ∈ arms → NoWhen a) → (∀ a, a ∈ arms → ∀ q ps, a.1 = .con q ps → ∃ k, Γ.ctors q = some k ∧ k.consts = c ∧ k.blocks = b) →
     compSwitch Γ cap tl env pats arms i l s = some (t, l') → pats.drop i = arms.map (·.1) → WF s → (∀ a, a ∈ l.pend.map (·.2) ++ l.ends → a < s.fz) → Settled F t s.fz t.fz (· ∈ l'.pend.map (·.2) ++ l'.ends) → Items F Γ t s.fz →
     Ends' F place l' t.pending failed fin s.fz isOpen →
@@ -477,7 +463,7 @@ theorem switch_arms {cap env : List String} {tl : Bool} {fin failed c b j : Nat}
   | [], i, l, l', s, t, H, nw, hc, h, dr, w, old, ag, it, en', W, σ, μ, k, P, ρ, v, rm, O, tp, E, T, e, hop, D => by
     simp only [evalArms] at D
     have hl := E.len
-    exact hno (hop rfl) rm O (by omega) D
+    exact hno (hop rfl) rm O (by omega) fun j y hj h => D j y hj (.inl h)
   | (p, none, b') :: r, i, l, l', s, t, H, nw, hc, h, dr, w, old, ag, it, en', W, σ, μ, k, P, ρ, v, rm, O, tp, E, T, e, hop, D => by
     simp only [compSwitch, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
     obtain ⟨⟨s1, fails⟩, h1, ⟨env2, n, s2⟩, h2, s3, h3, h4⟩ := h
@@ -703,7 +689,7 @@ theorem typed_entry {c b : Nat} {q : String} {ps : List Pat} {v : Val} (h : Pat.
   | _ => cases h
 
 /-- comp_match_switch, once the scrutinee has been pushed. -/
-theorem switch_run {cap env : List String} {tl : Bool} {K : Val → Store → Spec → Prop} (he : 0 < env.length) {arms : List (Pat × Option Expr × Expr)} (H : ArmsOk F ap N arms) {c b : Nat} (hs : dispatchShape Γ arms none 0 = some (c, b))
+theorem switch_run {cap env : List String} {tl : Bool} {K : Ans → Store → Spec → Prop} (he : 0 < env.length) {arms : List (Pat × Option Expr × Expr)} (H : ArmsOk F ap N arms) {c b : Nat} (hs : dispatchShape Γ arms none 0 = some (c, b))
     {s0 s2 s4 s7 : St} {l : Loose} {isOpen : Bool} {place : Option Nat → Nat} {base : Nat} (w : WF s0) (h3 : compSwitch Γ cap tl env (arms.map (·.1)) arms 0 ⟨[], [], []⟩ (switch c b s0) = some (s2, l))
     (SE : SwitchEnd s0 s2 s4 s7 c b l (fun j => firstArm Γ j 0 (arms.map (·.1))) isOpen place base) (hop : isOpen = ((List.range (c + b)).any (fun j => (firstArm Γ j 0 (arms.map (·.1))).isNone) || l.pend.any (·.1.isNone)))
     (ag : AgreeH F s7 s0.fz s7.fz) (it : Items F Γ s7 s0.fz) {x : Spec} {ρ : Locals} {v : Val} (hx : At s0 x σ) (O : Ok F W μ σ) (ra : VR W v σ.accu) (tp : VR W v (σ.stack (slot σ.sp.toNat))) (E : EnvOk W σ env cap ρ (UsesArms arms)) (T : TailOk F tl K env W σ)
@@ -744,7 +730,7 @@ theorem switch_run {cap env : List String} {tl : Bool} {K : Val → Store → Sp
     · have := hin q.2 (List.mem_append_left _ (List.mem_map.2 ⟨q, hq, rfl⟩))
       rw [ag q.2 (by omega) (by omega) (by rw [p7]; exact h2), kp q hq]
     · rw [hop, Bool.or_eq_true]; exact .inr (List.any_eq_true.2 ⟨q, hq, by rw [h]; rfl⟩)
-  have hno : isOpen = true → ∀ {W : World} {σ : Spec} {μ : Store} {k : Nat} {P : Nat → Spec → Prop}, Room σ → Ok F W μ σ → σ.sp.toNat < 2 ^ 15 - 1 → (∀ j y, k ≤ j → Failed F y → Must F P j y) → Must F P k (σ.at (place none)) := by
+  have hno : isOpen = true → ∀ {W : World} {σ : Spec} {μ : Store} {k : Nat} {P : Nat → Spec → Prop}, Room σ → Ok F W μ σ → σ.sp.toNat < 2 ^ 15 - 1 → (∀ j y, k ≤ j → Raised F W σ σ.sp.toNat .noMatch μ y → Must F P j y) → Must F P k (σ.at (place none)) := by
     intro ho W σ μ k P rm O hs D
     have mf := matchFailure_ext x2h.1.wf
     have hm := mf.1.wf.le
@@ -777,7 +763,7 @@ theorem match_ok {a : Expr} {arms : List (Pat × Option Expr × Expr)} (ha : Cor
     have p : 0 < τ.sp.toNat := by have rm : 256 ≤ τ.sp.toNat := rm; omega
     have kq := Kept.push (W := W1) p
     have hsp := kp.sp; have hsq := kq.sp
-    refine rest hy2 (O1.push p) rv (by rw [push_top]; exact rv) (((E.sub fun x h => .inr h).kept kp).kept kq) (((T.kept kp).kept kq).names (by simp)) ((D.later hj2).ret.bind fun u μ2 j3 y3 hj3 hy3 D => ?_)
+    refine rest hy2 (O1.push p) rv (by rw [push_top]; exact rv) (((E.sub fun x h => .inr h).kept kp).kept kq) (((T.kept kp).kept kq).names (by simp)) ((D.later hj2).ret.bind (fun u μ2 j3 y3 hj3 hy3 D => ?_) fun v μ y h => h.elim (fun h => .inl (Raised.kept h (kp.trans kq))) .inr)
     rcases hy3 with ⟨W2, υ, rfl, rm3, ru, kr, O2⟩ | h
     · have hsr := kr.sp
       have hadd : (υ.sp + BitVec.ofNat 15 1).toNat = υ.sp.toNat + 1 := add_nat (by omega)

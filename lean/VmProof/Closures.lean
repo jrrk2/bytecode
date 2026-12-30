@@ -78,15 +78,15 @@ theorem atom_ok' (s t : Spec) (tag : BitVec 32) (j r : Rtl) (hst : r.state = .EX
     exact this
 
 theorem atom0_ok (s : Spec) (j : Rtl) : Does code size none s (atExec code s .atom0 j) (exec code s .atom0) :=
-  atom_ok' s { s with pc := s.pc + 1 } 0 j _ rfl rfl ⟨s.pc + 1, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ rfl rfl rfl rfl
+  atom_ok' s { s with pc := s.pc + 1 } 0 j _ rfl rfl ⟨s.pc + 1, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ rfl rfl rfl rfl
 theorem atom_ok (s : Spec) (j : Rtl) : Does code size none s (atExec code s .atom j) (exec code s .atom) :=
-  atom_ok' s { s with pc := s.pc + 2 } _ j _ rfl rfl ⟨s.pc + 2, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ rfl rfl rfl rfl
+  atom_ok' s { s with pc := s.pc + 2 } _ j _ rfl rfl ⟨s.pc + 2, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ rfl rfl rfl rfl
 theorem pushatom0_ok (s : Spec) (j : Rtl) : Does code size none s (atExec code s .pushatom0 j) (exec code s .pushatom0) := by
-  refine atom_ok' s { s.push with pc := s.pc + 1 } 0 j _ rfl rfl ⟨s.pc + 1, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ rfl rfl rfl ?_
+  refine atom_ok' s { s.push with pc := s.pc + 1 } 0 j _ rfl rfl ⟨s.pc + 1, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ rfl rfl rfl ?_
   have := push_eq s
   norm at this ⊢; simp only [this, hdrF, atomPlan, Plan.regs, rep]; rfl
 theorem pushatom_ok (s : Spec) (j : Rtl) : Does code size none s (atExec code s .pushatom j) (exec code s .pushatom) := by
-  refine atom_ok' s { s.push with pc := s.pc + 2 } _ j _ rfl rfl ⟨s.pc + 2, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ rfl rfl rfl ?_
+  refine atom_ok' s { s.push with pc := s.pc + 2 } _ j _ rfl rfl ⟨s.pc + 2, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ rfl rfl rfl ?_
   have := push_eq s
   norm at this ⊢; simp only [this, hdrF, atomPlan, Plan.regs, rep]; rfl
 
@@ -128,7 +128,7 @@ theorem closure_ok (s : Spec) (j : Rtl) : Does code size none s (atExec code s .
       recHdr := fun h => absurd rfl h, recCode := fun h => absurd rfl h, recInfo := fun h => absurd rfl h }
   show Does code size none s _ (Spec.alloc { s with pc := s.pc + 3 } P.size (P.tag.setWidth 8) F (fun t => .next (t.drop nv.toNat)))
   refine alloc_ok s { s with pc := s.pc + 3 } P F _ _ 1 ok fl rfl rfl
-    ⟨s.pc + 3, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun h => ?_) rfl rfl ?_ fun hs pc r' h1 h2 => ?_
+    ⟨s.pc + 3, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun h => ?_) rfl rfl ?_ fun hs pc r' h1 h2 => ?_
   · simp only [P, closurePlan] at h ⊢
     show (3#32 + nv).toNat = _
     rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega
@@ -210,7 +210,7 @@ theorem grab_ok (s : Spec) (j : Rtl) : Does code size none s (atExec code s .gra
     show Does code size none s _ (Spec.alloc { s with pc := s.pc + 2 } P.size (P.tag.setWidth 8) F
       (fun s => Spec.ret { s with sp := s.sp + BitVec.ofNat 15 (1 + s.extra.toNat) }))
     refine alloc_ok s { s with pc := s.pc + 2 } P F _ _ 8 (fun _ => ok) fl rfl rfl
-      ⟨s.pc + 2, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun _ => ?_) rfl rfl ?_ fun _ pc r' h1 h2 => ?_
+      ⟨s.pc + 2, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun _ => ?_) rfl rfl ?_ fun _ pc r' h1 h2 => ?_
     · show (if s.extra.setWidth 32 < code (s.pc + 1) then 5#32 + s.extra.setWidth 32 else 0#32).toNat = _
       rw [if_pos (of_eq_true h1), BitVec.toNat_add, BitVec.toNat_setWidth, BitVec.toNat_ofNat]
       simp only [P, grabPlan]; omega
@@ -323,7 +323,7 @@ theorem closurerec_ok (s : Spec) (j : Rtl) : Does code size none s (atExec code 
         stack := lay s.stack ((t.drop nv.toNat).sp - BitVec.ofNat 15 f.toNat) f.toNat
           (fun i => .block (s.hp + BitVec.ofNat 18 (3 * (f.toNat - 1 - i)))) }))
     refine alloc_ok s { s with pc := s.pc + 3 } P F _ _ (f.toNat + 1 + 1) ok fl rfl rfl
-      ⟨s.pc + 3, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun h => ?_) rfl rfl ?_ fun hs pc r' h1 h2 => ?_
+      ⟨s.pc + 3, .intro rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl rfl⟩ (fun h => ?_) rfl rfl ?_ fun hs pc r' h1 h2 => ?_
     · simp only [P, recPlan] at h ⊢
       show (3#32 * f + nv).toNat = _
       rw [BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_ofNat]; omega

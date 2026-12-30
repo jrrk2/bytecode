@@ -1,4 +1,5 @@
-import Compiler.Arms
+import Compiler.Exn
+import Compiler.Prims
 /- Calls, and the main theorem for expressions. -/
 namespace Ml
 open Vm St
@@ -89,12 +90,12 @@ theorem app_ok (A : ApOk F ap N) (S : Strict ap) {f : Expr} {args : List Expr} (
         · exact G.int _
       · rw [lo i (by omega) (by omega)]; exact O.stk (by omega) h'
     have kp : Kept 3 W σ W { σ with sp := σ.sp - 3, stack := L } := ⟨by show (σ.sp - 3).toNat + 3 = _; omega, rfl, .refl _ _, fun i h h' => by
-      show Carry _ _ _ (L (slot i)); rw [lo i h (by omega)]; exact .refl _ _⟩
+      show Carry _ _ _ (L (slot i)); rw [lo i h (by omega)]; exact .refl _ _, rfl⟩
     rcases room_or { σ with sp := σ.sp - 3, stack := L } with rm1 | fu
     case inr => exact .full fu
     refine ha Γ cap ("" :: "" :: "" :: env) (s.br 31) s2 h2 a1.1.ext.wf (ag4.left (x3.trans A3.1.ext)) (it4.left (x3.trans A3.1.ext)) W _ { σ with sp := σ.sp - 3, stack := L } ρ μ (j + 1) P _ _
-      (a1.1.at.2 ⟨by rw [a1.1.cp], rm1⟩) O1 ((E.sub fun x h => .inr h).kept kp) (D.later (by omega)) fun vs μ1 W1 τ y j1 hj1 lv hy O2 kq sl D => ?_
-    refine hf Γ cap false _ s2 s3 h3 x2.wf ((ag4.right x2.le).left A3.1.ext) ((it4.right x2.le).left A3.1.ext) W1 y τ ρ μ1 j1 P K hy O2 (((E.sub fun x h => .inl h).kept kp).kept kq) .no (D.bind fun v μ2 j2 y2 hj2 hy2 D => ?_)
+      (a1.1.at.2 ⟨by rw [a1.1.cp], rm1⟩) O1 ((E.sub fun x h => .inr h).kept kp) (Fin.passes.kept kp) (D.later (by omega)) fun vs μ1 W1 τ y j1 hj1 lv hy O2 kq sl D => ?_
+    refine hf Γ cap false _ s2 s3 h3 x2.wf ((ag4.right x2.le).left A3.1.ext) ((it4.right x2.le).left A3.1.ext) W1 y τ ρ μ1 j1 P K hy O2 (((E.sub fun x h => .inl h).kept kp).kept kq) .no (D.bind (fun v μ2 j2 y2 hj2 hy2 D => ?_) (Fin.up (kp.trans kq)))
     rcases hy2 with ⟨W2, υ, hy2, rv, kr, O3⟩ | ⟨h, _⟩
     case inr => cases h
     have hs1 := kp.sp; have hs2 := kq.sp; have hs3 := kr.sp
@@ -108,7 +109,7 @@ theorem app_ok (A : ApOk F ap N) (S : Strict ap) {f : Expr} {args : List Expr} (
     have kall := (kp.trans kt)
     refine call_big (P := P) (N := N) (W := W2) (W1 := W) (σ := σ) (c' := s4.cp) (en := υ.stack (slot (υ.sp.toNat + args.length + 1))) (x := σ.extra.setWidth 31) (t := s4.here.patch (s.cp + 1) s4.cp)
       A S (v := v) (vs := vs) (by omega) l1 (by rw [ax _ (Nat.le_refl _) (by omega), A3.2.1]) (by rw [ax _ (by omega) (by omega), A3.2.2]) lv.symm pw.2.1 pw.2.2.2 O3 rv ?_ ⟨f0 0 (by omega), rfl, ⟨f0 2 (by omega), ?_⟩, by omega⟩ (by omega) ?_ (f0 1 (by omega))
-      (fun i h1 h2 => kall.stack i h1 h2) ((D.later (by omega)).imp fun v μ y h => .inl h)
+      (fun i h1 h2 => kall.stack i h1 h2) kall.trap ((D.later (by omega)).imp fun v μ y h => .inl h)
     · rw [show υ.sp.toNat = τ.sp.toNat by omega]; exact sl.kept kr (Nat.le_refl _) (by omega)
     · have := σ.extra.isLt; rw [BitVec.toNat_setWidth]; omega
     · apply BitVec.eq_of_toNat_eq; have := σ.extra.isLt; simp only [BitVec.toNat_setWidth]; omega
@@ -118,7 +119,7 @@ theorem app_ok (A : ApOk F ap N) (S : Strict ap) {f : Expr} {args : List Expr} (
     have x2 := compArgs_ext args h2 w
     have x3 := comp_ext f h3 x2.wf
     have xc := (compCall_ext x3.wf tl args.length (args.length + env.length)).1
-    refine ha Γ cap env s s2 h2 w (ag.left (x3.trans xc)) (it.left (x3.trans xc)) W x σ ρ μ k P _ _ hx O (E.sub fun x h => .inr h) D fun vs μ1 W1 τ y j1 hj1 lv hy O2 kq sl D => ?_
+    refine ha Γ cap env s s2 h2 w (ag.left (x3.trans xc)) (it.left (x3.trans xc)) W x σ ρ μ k P _ _ hx O (E.sub fun x h => .inr h) Fin.passes D fun vs μ1 W1 τ y j1 hj1 lv hy O2 kq sl D => ?_
     refine hf Γ cap false _ s2 s3 h3 x2.wf ((ag.right x2.le).left xc) ((it.right x2.le).left xc) W1 y τ ρ μ1 j1 P K hy O2 ((E.sub fun x h => .inl h).kept kq) .no (D.bind fun v μ2 j2 y2 hj2 hy2 D => ?_)
     rcases hy2 with ⟨W2, υ, hy2, rv, kr, O3⟩ | ⟨h, _⟩
     case inr => cases h
@@ -191,6 +192,14 @@ theorem comp_ok (A : ApOk F ap N) (S : Strict ap) : ∀ e : Expr, e.ok → Corre
   | .record fs, h => record_ok (fields_ok A S fs h)
   | .update a fs, h => update_ok (comp_ok A S a h.1) (fields_ok A S fs h.2)
   | .match a arms, h => match_ok (comp_ok A S a h.1) (arms_ok A S arms h.2)
+  | .exn k, _ => exn_ok k
+  | .raise a, h => raise_ok (comp_ok A S a h)
+  | .tryw a x b, h => tryw_ok x (comp_ok A S a h.1) (comp_ok A S b h.2.1) h.2.2
+  | .exnIs k a, h => exnIs_ok k (comp_ok A S a h)
+  | .exnArg a, h => exnArg_ok (comp_ok A S a h)
+  | .str v, _ => str_ok v
+  | .arr es, h => arr_ok (exprs_ok' A S es h.1) h.2
+  | .prim p es, h => prim_ok p (exprs_ok' A S es h)
 theorem args_ok (A : ApOk F ap N) (S : Strict ap) : ∀ l : List Expr, okArgs l → ArgsOk F ap (N + 1) l
   | [], _ => args_nil
   | a :: r, h => args_cons (comp_ok A S a h.1) (args_ok A S r h.2)

@@ -9,6 +9,8 @@ import VmProof.Ints
 import VmProof.Loops
 import VmProof.Alloc
 import VmProof.Closures
+import VmProof.Prims
+import VmProof.Bytes
 import VmProof.Refine
 import VmProof.Copy
 import VmProof.Forward

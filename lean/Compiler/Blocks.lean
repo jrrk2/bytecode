@@ -11,9 +11,9 @@ variable {F : Mem} {σ τ : Spec} {W W' W0 : World} {σ0 : Spec} {μ : Store} {P
 
 /-! ### MAKEBLOCK -/
 
-/-- What a new block stands for: a constructor with its arguments, or a tuple; or a record, which gets the next name. -/
+/-- What a new block stands for: a constructor with its arguments, or a tuple; or a record or an array, which gets the next name. -/
 def Fresh (t : Nat) (vs : List Val) (μ μ' : Store) (v : Val) (o : Obj) : Prop :=
-  (v = .block t vs ∧ o = .data t vs ∧ μ' = μ) ∨ (v = .ref μ.next ∧ o = .cell μ.next ∧ μ' = μ.new vs)
+  (v = .block t vs ∧ o = .data t vs ∧ μ' = μ) ∨ (v = .ref μ.next ∧ o = .cell μ.next none ∧ μ' = μ.new vs) ∨ (v = .arr μ.next vs.length ∧ o = .cell μ.next (some vs.length) ∧ μ' = μ.new vs)
 
 /-- The code of mkBlock, from `c` to `c'`. -/
 def BlockCode (F : Mem) (n tag c c' : Nat) : Prop :=
@@ -71,10 +71,14 @@ theorem block_ok' {tag c c' : Nat} {v0 v : Val} {vs : List Val} {μ' : Store} {o
     | zero => exact O.accu
     | succ i => show G F W σ (σ.stack (σ.sp + BitVec.ofNat 15 i)); rw [← slot_sp]; exact O.stk (by omega) (by omega)
   have fin : Ok F (W.add σ.hp o) μ' (allocd σ (vs.length + 1) (BitVec.ofNat 8 tag) σ.item) ∧ VR (W.add σ.hp o) v (.block σ.hp) := by
-    rcases fr with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
-    · exact ⟨alloc_new O hn (by omega) ⟨t1, fun t vs' e => by cases e; rfl⟩ t2 gi (fun l e => by cases e) rfl (Nat.le_refl _) (fun _ _ _ => rfl) ⟨by simp, fun j u hu => (flds j u hu).2⟩,
+    rcases fr with ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩ | ⟨rfl, rfl, rfl⟩
+    · exact ⟨alloc_new O hn (by omega) ⟨t1, fun t vs' e => by cases e; rfl⟩ t2 gi (fun l k e => by cases e) id rfl (Nat.le_refl _) (fun _ _ _ => rfl) ⟨by simp, fun j u hu => (flds j u hu).2⟩,
         σ.hp, rfl, by simp [World.add]⟩
-    · refine ⟨alloc_new O hn (by omega) ⟨t1, fun t vs' e => by cases e⟩ t2 gi (fun l e => ?_) rfl (Nat.le_succ _) (fun l i hl => ?_) (fun i u hu => ?_), σ.hp, rfl, by simp [World.add]⟩
+    · refine ⟨alloc_new O hn (by omega) ⟨t1, fun t vs' e => by cases e⟩ t2 gi (fun l k e => ?_) id rfl (Nat.le_succ _) (fun l i hl => ?_) ⟨fun m e => (by cases e), fun i u hu => ?_⟩, σ.hp, rfl, by simp [World.add]⟩
+      · cases e; exact ⟨rfl, Nat.lt_succ_self _⟩
+      · simp only [Store.new]; rw [if_neg (by omega)]
+      · simp only [Store.new, if_true] at hu; exact flds i u hu
+    · refine ⟨alloc_new O hn (by omega) ⟨t1, fun t vs' e => by cases e⟩ t2 gi (fun l k e => ?_) id rfl (Nat.le_succ _) (fun l i hl => ?_) ⟨fun m e => (by cases e; rfl), fun i u hu => ?_⟩, σ.hp, rfl, by simp [World.add]⟩
       · cases e; exact ⟨rfl, Nat.lt_succ_self _⟩
       · simp only [Store.new]; rw [if_neg (by omega)]
       · simp only [Store.new, if_true] at hu; exact flds i u hu
@@ -110,16 +114,16 @@ theorem expr_part {Γ : Ctx} {cap env : List String} {ρ : Locals} {e : Expr} (h
 
 theorem parts_ok {Γ : Ctx} {W0 : World} {σ0 : Spec} (hl : σ0.sp.toNat < 2 ^ 15) {ps : List Part} {rs : List (Store → Res)} (H : Zip (PartOk F N Γ W0 σ0) ps rs) (px : ∀ p, p ∈ ps → PartExt p) :
     ∀ {s t : St}, pushParts ps s = some t → WF s → AgreeH F t s.fz t.fz → Items F Γ t s.fz →
-    ∀ {x : Spec} {μ : Store} {k : Nat} {P : Nat → Spec → Prop} {Q : Val → Store → Spec → Prop} {κ : List Val → Store → Res}, At s x σ0 → Ok F W0 μ σ0 → Ends F P N Q k (evalParts rs μ κ) →
+    ∀ {x : Spec} {μ : Store} {k : Nat} {P : Nat → Spec → Prop} {Q : Ans → Store → Spec → Prop} {κ : List Val → Store → Res}, At s x σ0 → Ok F W0 μ σ0 → Passes F W0 σ0 Q → Ends F P N Q k (evalParts rs μ κ) →
     (∀ vs μ' W' τ y j, k ≤ j → vs.length = ps.length → At t y τ → Ok F W' μ' τ → Kept ps.length W0 σ0 W' τ → Slots W' τ τ.sp.toNat vs → Ends F P N Q j (κ vs μ') → Must F P j y) →
     Must F P k x := by
   induction H with
   | nil =>
-    intro s t h w ag it x μ k P Q κ hx O D g
+    intro s t h w ag it x μ k P Q κ hx O X D g
     cases h; simp only [evalParts] at D
     exact g [] μ W0 σ0 x k (Nat.le_refl _) rfl hx O (.refl _ _) (fun i v h => by simp at h) D
   | @cons p r ps rs hp _ ih =>
-    intro s t h w ag it x μ k P Q κ hx O D g
+    intro s t h w ag it x μ k P Q κ hx O X D g
     simp only [pushParts, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
     obtain ⟨s1, h1, s2, h2, h3⟩ := h; cases h3
     have px' := fun p hp => px p (List.mem_cons_of_mem _ hp)
@@ -127,8 +131,8 @@ theorem parts_ok {Γ : Ctx} {W0 : World} {σ0 : Spec} (hl : σ0.sp.toNat < 2 ^ 1
     have x2 := px p (List.mem_cons_self ..) _ _ _ h2 x1.wf
     have x3 := (push_ext x2.wf).1
     simp only [evalParts] at D
-    refine ih px' h1 w (ag.left (x2.trans x3)) (it.left (x2.trans x3)) hx O D fun vs μ1 W1 τ y j hj l1 hy O1 kp sl D => ?_
-    refine hp _ s1 s2 h2 x1.wf ((ag.right x1.le).left x3) ((it.right x1.le).left x3) W1 y τ μ1 j P hy O1 kp (D.bind fun v μ2 j2 y2 hj2 hy2 D => ?_)
+    refine ih px' h1 w (ag.left (x2.trans x3)) (it.left (x2.trans x3)) hx O X D fun vs μ1 W1 τ y j hj l1 hy O1 kp sl D => ?_
+    refine hp _ s1 s2 h2 x1.wf ((ag.right x1.le).left x3) ((it.right x1.le).left x3) W1 y τ μ1 j P hy O1 kp (D.bind (fun v μ2 j2 y2 hj2 hy2 D => ?_) (X _ _ _ kp))
     obtain ⟨W2, υ, hy2, rv, kq, O2⟩ := hy2
     have hs1 := kp.sp; have hs2 := kq.sp
     refine Must.push x2.wf (Ext.refl x3.wf) ((ag.right x1.le).right x2.le) hy2 fun j3 y3 hj3 rm hy3 => ?_
@@ -153,8 +157,8 @@ theorem blockParts_ok {Γ : Ctx} {W0 : World} {σ0 : Spec} (hl : σ0.sp.toNat < 
   have x2 := px p (List.mem_cons_self ..) _ _ _ h2 x1.wf
   obtain ⟨n, A, pe, code⟩ := mk_adds x2.wf (Nat.succ_pos ps.length) tag
   simp only [evalParts] at D
-  refine parts_ok hl H px' h1 w (ag.left (x2.trans A.ext)) (it.left (x2.trans A.ext)) hx O D fun vs μ1 W1 τ y j hj l1 hy O1 kp sl D => ?_
-  refine hp _ s1 s2 h2 x1.wf ((ag.right x1.le).left A.ext) ((it.right x1.le).left A.ext) W1 y τ μ1 j P hy O1 kp (D.bind fun v μ2 j2 y2 hj2 hy2 D => ?_)
+  refine parts_ok hl H px' h1 w (ag.left (x2.trans A.ext)) (it.left (x2.trans A.ext)) hx O Norm.passes D fun vs μ1 W1 τ y j hj l1 hy O1 kp sl D => ?_
+  refine hp _ s1 s2 h2 x1.wf ((ag.right x1.le).left A.ext) ((it.right x1.le).left A.ext) W1 y τ μ1 j P hy O1 kp (D.bind (fun v μ2 j2 y2 hj2 hy2 D => ?_) (Norm.passes (t := mkBlock (ps.length + 1) tag s2) _ _ _ kp))
   obtain ⟨W2, υ, hy2, rv, kq, O2⟩ := hy2
   have hs1 := kp.sp; have hs2 := kq.sp
   refine Must.adds A x2.wf pe ((ag.right x1.le).right x2.le) hy2 fun j3 hj3 rm ax => ?_
@@ -165,7 +169,7 @@ theorem blockParts_ok {Γ : Ctx} {W0 : World} {σ0 : Spec} (hl : σ0.sp.toNat < 
     · exact .inl ⟨n3, rfl, by rw [ax _ (Nat.le_refl _) (by omega), c1], by rw [ax _ (by omega) (by omega), c2]⟩
     · exact .inr ⟨rfl, by rw [ax _ (Nat.le_refl _) (by omega), c1], by rw [ax _ (by omega) (by omega), c2], by rw [ax _ (by omega) (by omega), c3]⟩
   have kall := kp.trans kq
-  refine block_ok (σ := υ.at s2.cp) (W0 := W0) (σ0 := σ0) (vs := vs) (v0 := v) (by omega) ht bc (O2.at _) rv (show Slots W2 υ υ.sp.toNat vs from ?_) fr (by rw [l1]; exact ⟨kall.sp, kall.extra, kall.env, kall.stack⟩) hl rfl fun j4 W3 ω hj4 O3 r3 k3 => ?_
+  refine block_ok (σ := υ.at s2.cp) (W0 := W0) (σ0 := σ0) (vs := vs) (v0 := v) (by omega) ht bc (O2.at _) rv (show Slots W2 υ υ.sp.toNat vs from ?_) fr (by rw [l1]; exact ⟨kall.sp, kall.extra, kall.env, kall.stack, kall.trap⟩) hl rfl fun j4 W3 ω hj4 O3 r3 k3 => ?_
   · rw [show υ.sp.toNat = τ.sp.toNat by omega]; exact sl.kept kq (Nat.le_refl _) (by omega)
   · refine D j4 _ (by omega) ⟨W3, ω, A.at.2 ⟨rfl, ?_⟩, r3, k3, O3⟩
     have := k3.sp; have rm : 256 ≤ υ.sp.toNat := rm
@@ -173,7 +177,7 @@ theorem blockParts_ok {Γ : Ctx} {W0 : World} {σ0 : Spec} (hl : σ0.sp.toNat < 
 
 /-! ### The expressions -/
 
-theorem Fin.norm {tl : Bool} {K : Val → Store → Spec → Prop} {t : St} {r : Res} (D : Ends F P N (Fin F tl K t W σ) k r) : Ends F P N (Norm F 0 t W σ) k r := D.imp fun _ _ _ h => .inl h
+theorem Fin.norm {tl : Bool} {K : Ans → Store → Spec → Prop} {t : St} {r : Res} (D : Ends F P N (Fin F tl K t W σ) k r) : Ends F P N (Norm F 0 t W σ) k r := D.imp fun _ _ _ h => .inl h
 
 theorem exprs_zip {Γ : Ctx} {cap env : List String} {ρ : Locals} : ∀ {es : List Expr}, (∀ e, e ∈ es → Correct F ap N e) → EnvOk W0 σ0 env cap ρ (UsesArgs es) →
     Zip (PartOk F N Γ W0 σ0) (compParts Γ cap env es) (es.map fun e μ => evalE ap N Γ e ρ μ)
@@ -223,7 +227,7 @@ theorem con_ok (c : String) {es : List Expr} (H : ∀ e, e ∈ es → Correct F 
     by_cases a0 : c.arity = 0
     · rw [if_pos a0] at h D m; cases h
       have e : (BitVec.ofNat 31 c.idx).toInt = c.idx := by rw [BitVec.toInt_eq_toNat_of_lt (by rw [BitVec.toNat_ofNat]; omega), BitVec.toNat_ofNat]; omega
-      exact Must.const w (BitVec.ofNat 31 c.idx) _ e.symm ag hx fun j y hj hy => D j y hj (.inl ⟨W, _, hy, rfl, ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _⟩, O.set_accu (G.int _)⟩)
+      exact Must.const w (BitVec.ofNat 31 c.idx) _ e.symm ag hx fun j y hj hy => D j y hj (.inl ⟨W, _, hy, rfl, ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _, rfl⟩, O.set_accu (G.int _)⟩)
     · rw [if_neg a0] at h D m
       exact exprs_ok H (by rintro rfl; simp at hl; omega) hn (by omega) h w ag it hx O E (Fin.norm D)
 
@@ -282,7 +286,7 @@ theorem record_parts {Γ : Ctx} {W0 : World} {σ0 : Spec} (hl : σ0.sp.toNat < 2
     cases z with
     | nil => exact D.elim
     | @cons p r ps rs a b =>
-      exact blockParts_ok hl (.cons a b) px (by simp at l; omega) (by omega) h w ag it (fun _ μ => .ref μ.next) (fun vs μ => μ.new vs) (fun vs μ => ⟨_, .inr ⟨rfl, rfl, rfl⟩⟩) hx O D
+      exact blockParts_ok hl (.cons a b) px (by simp at l; omega) (by omega) h w ag it (fun _ μ => .ref μ.next) (fun vs μ => μ.new vs) (fun vs μ => ⟨_, .inr (.inl ⟨rfl, rfl, rfl⟩)⟩) hx O D
 
 theorem recNames_small {α : Type} (Γ : Ctx) (fs : List (String × α)) : (recNames Γ fs).length < 65536 := by
   cases fs with
@@ -317,12 +321,12 @@ theorem kept_part {Γ : Ctx} {l i : Nat} (hl : σ0.sp.toNat < 2 ^ 15 - 1) (r : V
     rw [hv] at D
     obtain ⟨b, e, ob⟩ := r
     obtain ⟨m1, m2, m3⟩ := O.mem b _ ob
-    obtain ⟨hi, z, hz, r⟩ := m3 i u hv
+    obtain ⟨hi, z, hz, r⟩ := m3.2 i u hv
     have st := getfield_step (F := F) (c := ((s.emit 8).emit d).cp) (σ := { σ with accu := σ.stack (slot σ0.sp.toNat) }) (a := b) (i := i) (n := n) (v := z) (by
       rcases code with ⟨u1, u2, rfl⟩ | ⟨u0, u1, rfl⟩
       · exact .inl ⟨by rw [ax _ (Nat.le_refl _) (by omega), u1], by rw [ax _ (by omega) (by omega), u2], rfl⟩
       · exact .inr ⟨u0, by rw [ax _ (Nat.le_refl _) (by omega), u1], rfl⟩) e hz
-    exact .step st (D _ _ (by omega) ⟨W, { σ with accu := z }, A.at.2 ⟨by rw [A.cp], rm⟩, r, ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _⟩, O.set_accu (O.fld ob hi hz)⟩)
+    exact .step st (D _ _ (by omega) ⟨W, { σ with accu := z }, A.at.2 ⟨by rw [A.cp], rm⟩, r, ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _, rfl⟩, O.set_accu (O.fld ob hi hz)⟩)
 
 theorem update_ok {a : Expr} {fs : List (String × Expr)} (ha : Correct F ap N a) (H : ∀ f e, (f, e) ∈ fs → Correct F ap N e) : Correct F ap N (.update a fs) := by
   intro Γ cap tl env s t h w ag it W x σ ρ μ k P K hx O E T D
@@ -351,6 +355,10 @@ theorem update_ok {a : Expr} {fs : List (String × Expr)} (ha : Correct F ap N a
   | clo _ _ _ _ _ => exact D.elim
   | pap _ _ _ _ _ _ => exact D.elim
   | block _ _ => exact D.elim
+  | exn _ => exact D.elim
+  | str _ => exact D.elim
+  | arr _ _ => exact D.elim
+  | bytes _ _ => exact D.elim
   | ref l =>
   refine Must.push x1.wf e3 a1 hy fun j2 y2 hj2 rm hy2 => ?_
   have p : 0 < τ.sp.toNat := by have rm : 256 ≤ τ.sp.toNat := rm; omega
@@ -364,7 +372,7 @@ theorem update_ok {a : Expr} {fs : List (String × Expr)} (ha : Correct F ap N a
     obtain ⟨i', e2, rfl⟩ := Option.map_eq_some_iff.1 h2
     rw [e1] at e2; cases e2
     exact kept_part (by omega) (by rw [push_top]; exact rv)
-  refine record_parts (by omega) h2 (recNames_small Γ fs) px (fun rs h => order_zip fz.1 fz.2 rd h2 h) h3 x2.wf ((a1.right x2.le).left x4) ((i1.right x2.le).left x4) hy2 (O1.push p) (((D.later (by omega)).ret).bind fun u μ j3 y3 hj3 hy3 D => ?_)
+  refine record_parts (by omega) h2 (recNames_small Γ fs) px (fun rs h => order_zip fz.1 fz.2 rd h2 h) h3 x2.wf ((a1.right x2.le).left x4) ((i1.right x2.le).left x4) hy2 (O1.push p) (((D.later (by omega)).ret).bind (fun u μ j3 y3 hj3 hy3 D => ?_) (Norm.up (kp.trans kq)))
   obtain ⟨W2, υ, hy3, ru, kr, O2⟩ := hy3
   have hsr := kr.sp
   have hadd : (υ.sp + BitVec.ofNat 15 1).toNat = υ.sp.toNat + 1 := add_nat (by omega)

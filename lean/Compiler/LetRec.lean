@@ -59,7 +59,7 @@ theorem dummies_ok : ∀ {bs : Defs} {env : List String} {s : St} {σ x : Spec} 
     have kp := Kept.push (W := W) (σ := { σ with accu := .int 0 }) p
     refine dummies_ok (bs := r) x2.wf ((ag.right x1.le).right x2.le) hy2 ((O.set_accu (G.int 0)).push p) fun j3 y3 τ hj3 hy3 O3 kq => ?_
     exact g j3 y3 τ (by omega) hy3 O3 (by
-      have := (show Kept 1 W σ W ({ σ with accu := .int 0 } : Spec).push from ⟨kp.sp, kp.extra, kp.env, kp.stack⟩).trans kq
+      have := (show Kept 1 W σ W ({ σ with accu := .int 0 } : Spec).push from ⟨kp.sp, kp.extra, kp.env, kp.stack, kp.trap⟩).trans kq
       rwa [Nat.add_comm] at this)
 
 /-- ASSIGN i -/
@@ -149,7 +149,7 @@ theorem build_ok {Γ : Ctx} {ρ : Locals} {cap env : List String} {bs : Defs} {t
       · exact O1.stk h h'
     have kr : Kept bs.length W0 σ0 W1 { τ with accu := .int 0, stack := fun a => if a = slot (τ.sp.toNat + i) then τ.accu else τ.stack a } := by
       have := kp.trans kq
-      refine ⟨this.sp, this.extra, this.env, fun i' u1 u2 => ?_⟩
+      refine ⟨this.sp, this.extra, this.env, fun i' u1 u2 => ?_, this.trap⟩
       show Carry _ _ _ (if slot i' = _ then _ else _)
       have nn := ne (i' - τ.sp.toNat) (by omega) (by omega)
       rw [show τ.sp.toNat + (i' - τ.sp.toNat) = i' by omega] at nn
@@ -203,6 +203,7 @@ structure Same (τ υ : Spec) : Prop where
   env : υ.env = τ.env
   extra : υ.extra = τ.extra
   stack : ∀ i, τ.sp.toNat ≤ i → i < 2 ^ 15 → υ.stack (slot i) = τ.stack (slot i)
+  trap : υ.trap = τ.trap
 
 section tie
 variable {Γ : Ctx} {ρ : Locals} {bs : Defs} {env2 : List String} {tk : Nat} {made : List (String × List String)}
@@ -305,7 +306,7 @@ theorem patchOne_ok (Gr : Group Γ ρ bs env2 tk made W τ) {x : String} {full :
     have cne : ∀ j, j < bsize σ a.toNat → j ≠ 2 + pre.length → cellAt a j ≠ cellAt a (2 + pre.length) := fun j h h' e => h' (O.cell_ne m1 m1 h (by omega) e).2
     have O' : Ok F W μ υ := by
       refine write_ok (τ := υ) O (a := a) (i := 2 + pre.length) (y := .block a') m1 m2.1 (by omega) o1 ga u2 (by rw [← hυ]; rfl) (by rw [← hυ]; rfl) (by rw [← hυ]; rfl) (by rw [← hυ]; exact G.int 0)
-        (by rw [← hυ]; exact O.env) (fun i h h' => ?_) rfl rfl fun b o hb hh => ?_
+        (by rw [← hυ]; exact O.env) (fun i h h' => ?_) rfl rfl (fun _ _ _ _ _ => rfl) fun b o hb _ hh => ?_
       · rw [u1] at h; rw [show BitVec.ofNat 15 i = slot i from rfl, u3 i h (by omega)]; exact O.stk h h'
       · by_cases ne : b = a
         · subst ne; rw [d5] at hb; cases hb
@@ -318,7 +319,7 @@ theorem patchOne_ok (Gr : Group Γ ρ bs env2 tk made W τ) {x : String} {full :
               have := (List.getElem?_eq_some_iff.mp hz).1
               exact ⟨w, by rw [val, if_neg (cne _ (by omega) (by omega))]; exact w1, w2⟩
         · exact hh ne
-    have S' : Same τ υ := ⟨u1.trans S.sp, by rw [← hυ]; exact S.env, by rw [← hυ]; exact S.extra, fun i h h' => by rw [u3 i (by rw [hs]; exact h) h', S.stack i h h']⟩
+    have S' : Same τ υ := ⟨u1.trans S.sp, by rw [← hυ]; exact S.env, by rw [← hυ]; exact S.extra, fun i h h' => by rw [u3 i (by rw [hs]; exact h) h', S.stack i h h'], by rw [← hυ]; exact S.trap⟩
     have stays : Stays env2 bs made τ σ.heap υ.heap := by
       intro x' caps' p' c' hm' hp' hc' ⟨i1, i2, b1, b2, f1, f2, f3, f4, f5⟩
       refine ⟨i1, i2, b1, b2, f1, f2, f3, f4, ?_⟩
@@ -399,9 +400,12 @@ noncomputable def World.ready (W : World) (t : Nat) (A : BitVec 18 → Prop) : W
 theorem ready_same {t : Nat} {A : BitVec 18 → Prop} {a : BitVec 18} {o : Obj} (h : W.obj a = some o) (n : ∀ c q caps, o ≠ .clo c q caps (some t)) : (W.ready t A).obj a = some o := by
   simp only [World.ready, h]
   cases o with
-  | cell l => rfl
+  | cell l _ => rfl
   | pap c as q caps => rfl
   | data _ _ => rfl
+  | exn _ => rfl
+  | str _ => rfl
+  | bytes _ _ => rfl
   | clo c q caps tie =>
     cases tie with
     | none => rfl
@@ -427,10 +431,14 @@ theorem ready_vr {t : Nat} {A : BitVec 18 → Prop} {v : Val} {y : Value} (h : V
   | clo Γ ps b ρ grp => obtain ⟨a, q, caps, e, h⟩ := h; exact ⟨a, q, caps, e, ready_same h fun _ _ _ g => by cases g⟩
   | pap Γ ps b ρ grp args => obtain ⟨a, q, caps, e, h⟩ := h; exact ⟨a, q, caps, e, ready_same h fun _ _ _ g => by cases g⟩
   | block t vs => obtain ⟨a, e, h⟩ := h; exact ⟨a, e, ready_same h fun _ _ _ g => by cases g⟩
+  | exn k => obtain ⟨a, e, h⟩ := h; exact ⟨a, e, ready_same h fun _ _ _ g => by cases g⟩
+  | str _ => obtain ⟨a, e, h⟩ := h; exact ⟨a, e, ready_same h fun _ _ _ g => by cases g⟩
+  | arr _ _ => obtain ⟨a, e, h⟩ := h; exact ⟨a, e, ready_same h fun _ _ _ g => by cases g⟩
+  | bytes _ _ => obtain ⟨a, e, h⟩ := h; exact ⟨a, e, ready_same h fun _ _ _ g => by cases g⟩
 
 theorem objOk_ready {t : Nat} {A : BitVec 18 → Prop} {heap : BitVec 18 → Cell} {a : BitVec 18} {m : Nat} {o : Obj} (h : ObjOk F W μ heap a m o) : ObjOk F (W.ready t A) μ heap a m o := by
   cases o with
-  | cell l => intro i v hv; obtain ⟨h1, y, h2, h3⟩ := h i v hv; exact ⟨h1, y, h2, ready_vr h3⟩
+  | cell l _ => exact ⟨h.1, fun i v hv => by obtain ⟨h1, y, h2, h3⟩ := h.2 i v hv; exact ⟨h1, y, h2, ready_vr h3⟩⟩
   | clo c q caps tie =>
     obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := h
     refine ⟨h1, h2, h3, h4, h5, h6, h7, fun j x hx => ?_⟩
@@ -440,6 +448,9 @@ theorem objOk_ready {t : Nat} {A : BitVec 18 → Prop} {heap : BitVec 18 → Cel
     obtain ⟨h1, h2, h3, h4, ⟨b, h5, h6⟩, h7⟩ := h
     exact ⟨h1, h2, h3, h4, ⟨b, h5, ready_same h6 fun _ _ _ g => by cases g⟩, fun j v hv => by obtain ⟨y, h1, h2⟩ := h7 j v hv; exact ⟨y, h1, ready_vr h2⟩⟩
   | data i vs => exact ⟨h.1, fun j v hv => by obtain ⟨y, h1, h2⟩ := h.2 j v hv; exact ⟨y, h1, ready_vr h2⟩⟩
+  | exn _ => trivial
+  | str _ => trivial
+  | bytes _ _ => trivial
 
 theorem ready_carry {t : Nat} {A : BitVec 18 → Prop} {x y : Value} (h : Carry W0 x W y) (n : ∀ (a : BitVec 18) c q caps, W0.obj a ≠ some (.clo c q caps (some t))) : Carry W0 x (W.ready t A) y := by
   cases x with
@@ -496,10 +507,10 @@ theorem tied_ok (nd : (names bs).Nodup) (Gr : Group Γ ρ bs env2 tk made W τ) 
       exact key bs nd h1 hd
     subst this
     exact ⟨i, a, q, caps, h3, h4, ready_new h5 ⟨_, caps, i, hm, h3, h4⟩⟩
-  refine ⟨{ fit := O.fit, snd := O.snd, mem := ?_, inj := ?_, fresh := ?_, globs := ?_ }, fun d hd => ?_⟩
-  · intro a o h
+  refine ⟨{ fit := O.fit, snd := O.snd, mem' := ?_, inj' := ?_, fresh' := ?_, globs := ?_, exn := ?_, exn1 := ?_, exns := fun k hk => ready_vr (O.exns k hk), strs := fun a s h => ?_, byt := fun a l n h => ?_, bound := ready_vr O.bound }, fun d hd => ?_⟩
+  · intro a o h nx
     rcases ready_back h with h | ⟨⟨x, caps, i, hm, hi, ha⟩, c, q, caps', hw, rfl⟩
-    · obtain ⟨h1, h2, h3⟩ := O.mem a o h; exact ⟨h1, h2, objOk_ready h3⟩
+    · obtain ⟨h1, h2, h3⟩ := O.mem a o h nx; exact ⟨h1, h2, objOk_ready h3⟩
     · obtain ⟨h1, h2, h3⟩ := O.mem a _ hw
       obtain ⟨a1, d, q1, i1, g1, g2, g3, g4, g5⟩ := Gr.all _ hm
       simp only at g3; rw [hi] at g3; cases g3; rw [ha] at g4; cases g4
@@ -520,19 +531,37 @@ theorem tied_ok (nd : (names bs).Nodup) (Gr : Group Γ ρ bs env2 tk made W τ) 
         refine ⟨(fnOf Γ ρ bs d').val, ?_, a3, q4, caps4, rfl, c3⟩
         rw [← e]; exact group_in nd hd'
       · obtain ⟨v, v1, v2⟩ := r (.inr m); exact ⟨v, v1, ready_vr v2⟩
-  · intro a a' l h1 h2
-    refine O.inj a a' l ?_ ?_
+  · intro a a' o o' l h1 h2 n1 n2
+    refine O.inj' a a' o o' l ?_ ?_ n1 n2
+    · rcases ready_back h1 with h | ⟨_, _, _, _, _, h⟩
+      · exact h
+      · subst h; cases n1
+    · rcases ready_back h2 with h | ⟨_, _, _, _, _, h⟩
+      · exact h
+      · subst h; cases n2
+  · intro a o l h n
+    rcases ready_back h with h | ⟨_, _, _, _, _, h⟩
+    · exact O.fresh' a o l h n
+    · subst h; cases n
+  · intro k v hv; obtain ⟨h1, h2⟩ := O.globs k v hv; exact ⟨h1, ready_vr h2⟩
+  · intro a k h
+    rcases ready_back h with h | ⟨_, _, _, _, _, h⟩
+    · exact (O.exn a k h).keep (fun _ _ => rfl) fun b _ hb => by simp only [World.ready, hb]
+    · cases h
+  · intro a a' k h1 h2
+    refine O.exn1 a a' k ?_ ?_
     · rcases ready_back h1 with h | ⟨_, _, _, _, _, h⟩
       · exact h
       · cases h
     · rcases ready_back h2 with h | ⟨_, _, _, _, _, h⟩
       · exact h
       · cases h
-  · intro a l h
-    rcases ready_back h with h | ⟨_, _, _, _, _, h⟩
-    · exact O.fresh a l h
+  · rcases ready_back h with h | ⟨_, _, _, _, _, h⟩
+    · exact ⟨(O.strs a s h).at_, (O.strs a s h).place⟩
     · cases h
-  · intro k v hv; obtain ⟨h1, h2⟩ := O.globs k v hv; exact ⟨h1, ready_vr h2⟩
+  · rcases ready_back h with h | ⟨_, _, _, _, _, h⟩
+    · exact (O.byt a l n h).world (O.byt a l n h).place
+    · cases h
   · obtain ⟨i, a, q, caps, h1, h2, h3⟩ := clo d hd
     refine ⟨i, h1, a, q, caps, ?_, h3⟩
     have := Gr.low d.1 i (List.mem_map.2 ⟨d, hd, rfl⟩) h1
@@ -569,12 +598,12 @@ theorem letrec_ok {ap : Val → List Val → Store → Res} {bs : Defs} {b : Exp
     · obtain ⟨z, h1, h2⟩ := List.mem_map.1 (hc x (.inl h)); exact ⟨z.2, h2 ▸ h1⟩
     · rw [idx_in (List.mem_reverse.2 h)] at e; have := idx_lt e; omega
   have a2 := a1.right x2.le
-  refine patchAll_ok Gr h3 (fun _ h => h) x2.wf (a2.left e4) hy2 O2 ⟨rfl, rfl, rfl, fun _ _ _ => rfl⟩ fun j3 y3 υ hj3 hy3 O3 S3 _ fl => ?_
+  refine patchAll_ok Gr h3 (fun _ h => h) x2.wf (a2.left e4) hy2 O2 ⟨rfl, rfl, rfl, fun _ _ _ => rfl, rfl⟩ fun j3 y3 υ hj3 hy3 O3 S3 _ fl => ?_
   obtain ⟨O4, hv⟩ := tied_ok nd Gr O3 S3 fl
   generalize hW : W2.ready tk (Addr ((names bs).reverse ++ env) made τ) = W4 at O4 hv
   have hs3 : υ.sp.toNat = τ.sp.toNat := congrArg BitVec.toNat S3.sp
   have kp4 : Kept bs.length W σ W4 υ := by
-    refine ⟨by omega, S3.extra.trans kp2.extra, ?_, fun i h1 h2 => ?_⟩
+    refine ⟨by omega, S3.extra.trans kp2.extra, ?_, fun i h1 h2 => ?_, S3.trap.trans kp2.trap⟩
     · rw [S3.env, ← hW]; exact ready_carry kp2.env fr
     · rw [S3.stack i (by omega) (by omega), ← hW]; exact ready_carry (kp2.stack i h1 h2) fr
   have E4 : EnvOk W4 υ ((names bs).reverse ++ env) cap (group Γ ρ bs ++ ρ) (Uses b) := by

@@ -1,0 +1,62 @@
+--- a/io/comp.ml	2026-12-29 09:25:44.648610997 +0000
++++ b/io/comp.ml	2026-12-29 09:25:44.650169061 +0000
+@@ -502,6 +502,10 @@
+               (* \xHH *)
+               bytes_set b !n (char_of_int (hex_val (char_at (!j + 2)) * 16 + hex_val (char_at (!j + 3))));
+               n := !n + 1; j := !j + 4
++            end else if !j + 3 < !line_len && is_digit e && is_digit (char_at (!j + 2)) && is_digit (char_at (!j + 3)) then begin
++              (* \ddd *)
++              bytes_set b !n (char_of_int (((e - 48) * 100 + (char_at (!j + 2) - 48) * 10 + char_at (!j + 3) - 48) land 255));
++              n := !n + 1; j := !j + 4
+             end else begin
+               let v = if e = 110 then 10 else if e = 98 then 8 else if e = 114 then 13
+                       else if e = 116 then 9 else e in
+@@ -529,7 +533,8 @@
+         while !j < !line_len && (is_alpha (char_at !j) || is_digit (char_at !j)) do j := !j + 1 done;
+         go !j (TId (substring i !j) :: acc)
+       end else begin
+-        let n = symbol_len i in
++        (* [| is a token: the bar does not go with an operator after it, as in [|-1|] and [|!r|] *)
++        let n = if c = 124 && i > 0 && char_at (i - 1) = 91 && i + 1 < !line_len && char_at (i + 1) <> 124 then 1 else symbol_len i in
+         if n = 0 then Err "unexpected character"
+         else go (i + n) (TSym (substring i (i + n)) :: acc)
+       end
+@@ -2472,7 +2477,7 @@
+    has about 560, this file compiled by itself over 1100 and growing -- and the session's builtins, definitions and literals come after.
+    They used to start at 1024, which the self-compiled image outgrew: its literals (the prompt "# " among them) were overwritten by the
+    first builtin's argument.  2048 leaves a margin; the proper fix is for the core to say how many the running image has (TODO). *)
+-let globals_max = 8192
++let globals_max = 8191    (* and the last slot, 8191, is the machine's: the exception it raises for an index out of bounds *)
+ let next_global = ref 2048
+ let doorway = ref (0 - 1)
+ 
+@@ -3746,9 +3751,11 @@
+   | v :: r ->
+     (if flit_slot !float_lits v < 0 then begin
+        let k = !next_global in
+-       next_global := k + 1;
+-       float_lits := (v, k) :: !float_lits;
+-       if !img_mode then img_flts := (v, k) :: !img_flts else install_float k v
++       if k < globals_max then begin
++         next_global := k + 1;
++         float_lits := (v, k) :: !float_lits;
++         if !img_mode then img_flts := (v, k) :: !img_flts else install_float k v
++       end
+      end);
+     install_floats r
+ 
+@@ -3776,9 +3783,11 @@
+   | t :: r ->
+     (if lit_slot !literals t < 0 then begin
+        let k = !next_global in
+-       next_global := k + 1;
+-       literals := (t, k) :: !literals;
+-       if !img_mode then img_strs := (t, k) :: !img_strs else install_literal k t
++       if k < globals_max then begin         (* else it has no slot, and comp says so *)
++         next_global := k + 1;
++         literals := (t, k) :: !literals;
++         if !img_mode then img_strs := (t, k) :: !img_strs else install_literal k t
++       end
+      end);
+     install_all r
+ 

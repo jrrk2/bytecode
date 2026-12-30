@@ -1,0 +1,55 @@
+--- a/ocaml4142_vm_rtl.sv	2026-12-30 08:26:09.541985238 +0000
++++ b/ocaml4142_vm_rtl.sv	2026-12-30 08:26:09.576922287 +0000
+@@ -696,7 +696,6 @@
+   logic [VALUEW-1:0] temp_heap_val;
+   logic [VALUEW-1:0] temp_value;
+   logic [VALUEW-1:0] temp_index;
+-  logic [VALUEW-1:0] temp_array_ptr;
+   logic [VALUEW-1:0] temp_base_ptr;
+   state_t bound_next;   // the access to make once its index has been checked
+   logic [VALUEW-1:0] temp_return_pc, temp_return_env;
+@@ -2542,7 +2541,8 @@
+               state_d = S_STRBOUND_HDR;
+             end
+ 
+-            // SETVECTITEM: accu.(Int_val sp[0]) <- sp[1]; pops both
++            // SETVECTITEM: accu.(Int_val sp[0]) <- sp[1]; pops both.  OCaml leaves an index outside the array undefined
++            // here and in GETVECTITEM; this machine checks both, as caml_array_set and caml_array_get do.
+             SETVECTITEM:
+             if (!rd_phase) begin
+               stack_read_a(sp);  // index
+@@ -2552,7 +2552,9 @@
+               temp_index <= Int_val(st_rd_a);
+               temp_value <= st_rd_b;
+               temp_base_ptr <= accu;
+-              state_d = S_SETVECTITEM_WRITE;
++              temp_heap_addr <= Heap_index_of_ptr(accu);  // the header, for the array's size
++              state_d = S_HEAP_READ;
++              next_state_after_mem <= S_ARRBOUND_SET;
+             end
+ 
+             GETVECTITEM:
+@@ -2561,12 +2563,10 @@
+               hold_for_read();
+             end else begin
+               temp_index <= Int_val(st_rd_a);  // Get index from stack
+-              temp_array_ptr <= accu;  // Save array pointer
+               sp_d = sp + 1;  // Pop index from stack
+-              // Read from array[index + 1] (skip header at index 0)
+-              temp_heap_addr <= Heap_index_of_ptr(accu) + Int_val(st_rd_a) + 1;
++              temp_heap_addr <= Heap_index_of_ptr(accu);  // the header, for the array's size
+               state_d = S_HEAP_READ;
+-              next_state_after_mem <= S_GETVECTITEM_DONE;
++              next_state_after_mem <= S_ARRBOUND_GET;
+             end
+ 
+             C_CALL1: begin
+@@ -4131,7 +4131,7 @@
+         end
+ 
+ 
+-        S_GETVECTITEM_DONE: begin
++        S_GETVECTITEM_DONE: begin  // not entered: GETVECTITEM goes through S_ARRBOUND_GET
+           accu_d  = temp_heap_val;  // Array element now in accu
+           state_d = S_DONE;
+         end

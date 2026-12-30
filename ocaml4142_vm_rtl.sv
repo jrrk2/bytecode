@@ -696,7 +696,6 @@ module ocaml4142_vm_rtl #(
   logic [VALUEW-1:0] temp_heap_val;
   logic [VALUEW-1:0] temp_value;
   logic [VALUEW-1:0] temp_index;
-  logic [VALUEW-1:0] temp_array_ptr;
   logic [VALUEW-1:0] temp_base_ptr;
   state_t bound_next;   // the access to make once its index has been checked
   logic [VALUEW-1:0] temp_return_pc, temp_return_env;
@@ -1088,8 +1087,8 @@ module ocaml4142_vm_rtl #(
       CLOSURE: alloc_need = 3 + nvars;
       CLOSUREREC: alloc_need = 3 * imm + nvars;  // header + 3f - 1 + nvars
       GRAB: alloc_need = (extra_args < imm) ? 5 + extra_args : 0;
-      // caml_create_bytes, and the float primitives that box their answer
-      C_CALL1: alloc_need = (imm == 16'h052) ? (Int_val(accu) >> 2) + 2
+      // caml_create_bytes, and the float primitives that box their answer; a length outside 0..262139 raises before anything is allocated
+      C_CALL1: alloc_need = (imm == 16'h052) ? ((Int_val(accu) < 0 || Int_val(accu) > 262139) ? 0 : (Int_val(accu) >> 2) + 2)
                           : (imm == 16'h12f || imm == 16'h000 ||
                              imm == 16'h157 || imm == 16'h077) ? 3 : 0;
       // caml_make_vect len init: a header and len fields; a length outside 0..65535 raises before anything is allocated
@@ -2512,34 +2511,38 @@ module ocaml4142_vm_rtl #(
               next_state_after_mem <= S_VECTLENGTH_CALC;
             end
 
-            // GETSTRINGCHAR / GETBYTESCHAR: accu = the byte at Int_val sp[0]; pops it
+            // GETSTRINGCHAR / GETBYTESCHAR: accu = the byte at Int_val sp[0]; pops it.  OCaml leaves an index outside
+            // the string undefined here; this machine checks it, as caml_string_get does, and raises Invalid_argument.
             GETSTRINGCHAR, GETBYTESCHAR:
             if (!rd_phase) begin
               stack_read_a(sp);  // index
               hold_for_read();
             end else begin
-              temp_heap_addr <= Heap_index_of_ptr(accu) + 1 + st_rd_a[HEAP_AW+2:3];
-              str_byte <= st_rd_a[2:1];
+              temp_base_ptr <= accu;
+              temp_index    <= Int_val(st_rd_a);
+              bound_next    <= S_STRGET_READ;
               sp_d = sp + 1;
-              state_d = S_STRGET_READ;
+              state_d = S_STRBOUND_HDR;
             end
 
-            // SETBYTESCHAR: accu.[Int_val sp[0]] <- Int_val sp[1]; pops both; accu = unit
+            // SETBYTESCHAR: accu.[Int_val sp[0]] <- Int_val sp[1]; pops both; accu = unit.  The index is checked, as caml_bytes_set's is.
             SETBYTESCHAR:
             if (!rd_phase) begin
               stack_read_a(sp);  // index
               stack_read_b(sp + 1);  // the char
               hold_for_read();
             end else begin
-              temp_heap_addr <= Heap_index_of_ptr(accu) + 1 + st_rd_a[HEAP_AW+2:3];
-              str_byte <= st_rd_a[2:1];
+              temp_base_ptr <= accu;
+              temp_index    <= Int_val(st_rd_a);
+              bound_next    <= S_BYTESET_RMW;
               byte_value <= st_rd_b[8:1];
               sp_d = sp + 2;
               accu_d = VAL_UNIT;
-              state_d = S_BYTESET_RMW;
+              state_d = S_STRBOUND_HDR;
             end
 
-            // SETVECTITEM: accu.(Int_val sp[0]) <- sp[1]; pops both
+            // SETVECTITEM: accu.(Int_val sp[0]) <- sp[1]; pops both.  OCaml leaves an index outside the array undefined
+            // here and in GETVECTITEM; this machine checks both, as caml_array_set and caml_array_get do.
             SETVECTITEM:
             if (!rd_phase) begin
               stack_read_a(sp);  // index
@@ -2549,7 +2552,9 @@ module ocaml4142_vm_rtl #(
               temp_index <= Int_val(st_rd_a);
               temp_value <= st_rd_b;
               temp_base_ptr <= accu;
-              state_d = S_SETVECTITEM_WRITE;
+              temp_heap_addr <= Heap_index_of_ptr(accu);  // the header, for the array's size
+              state_d = S_HEAP_READ;
+              next_state_after_mem <= S_ARRBOUND_SET;
             end
 
             GETVECTITEM:
@@ -2558,12 +2563,10 @@ module ocaml4142_vm_rtl #(
               hold_for_read();
             end else begin
               temp_index <= Int_val(st_rd_a);  // Get index from stack
-              temp_array_ptr <= accu;  // Save array pointer
               sp_d = sp + 1;  // Pop index from stack
-              // Read from array[index + 1] (skip header at index 0)
-              temp_heap_addr <= Heap_index_of_ptr(accu) + Int_val(st_rd_a) + 1;
+              temp_heap_addr <= Heap_index_of_ptr(accu);  // the header, for the array's size
               state_d = S_HEAP_READ;
-              next_state_after_mem <= S_GETVECTITEM_DONE;
+              next_state_after_mem <= S_ARRBOUND_GET;
             end
 
             C_CALL1: begin
@@ -2578,13 +2581,16 @@ module ocaml4142_vm_rtl #(
                     state_d = S_DUP_HDR;
                   end
                 end
-                16'h052: begin  // caml_create_bytes len: zero-filled, padded like a string
-                  alloc_base <= hp;
-                  alloc_wosize <= (Int_val(accu) >> 2) + 1;
-                  temp_index <= Int_val(accu);
-                  heap_write(hp, Make_header((Int_val(accu) >> 2) + 1, STRING_TAG));
-                  alloc_i <= 0;
-                  state_d = S_CREATE_BYTES;
+                16'h052: begin  // caml_create_bytes len: zero-filled, padded like a string; more than 65535 words, or a negative length, raises Invalid_argument
+                  if (Int_val(accu) < 0 || Int_val(accu) > 262139) state_d = S_BOUND_ERROR;
+                  else begin
+                    alloc_base <= hp;
+                    alloc_wosize <= (Int_val(accu) >> 2) + 1;
+                    temp_index <= Int_val(accu);
+                    heap_write(hp, Make_header((Int_val(accu) >> 2) + 1, STRING_TAG));
+                    alloc_i <= 0;
+                    state_d = S_CREATE_BYTES;
+                  end
                 end
                 16'h164: ;  // caml_string_of_bytes: the same block (safe-string)
                 16'h0f7, 16'h116: begin  // caml_ml_bytes_length, caml_ml_string_length
@@ -4125,7 +4131,7 @@ module ocaml4142_vm_rtl #(
         end
 
 
-        S_GETVECTITEM_DONE: begin
+        S_GETVECTITEM_DONE: begin  // not entered: GETVECTITEM goes through S_ARRBOUND_GET
           accu_d  = temp_heap_val;  // Array element now in accu
           state_d = S_DONE;
         end

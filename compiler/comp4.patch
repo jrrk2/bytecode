@@ -1,0 +1,67 @@
+--- a/io/comp.ml	2026-12-29 08:02:18.189828959 +0000
++++ b/io/comp.ml	2026-12-29 08:02:18.191729445 +0000
+@@ -13,7 +13,7 @@
+ 
+    The language: integers and booleans; + - * / mod; = <> < > <= >=;
+    if/then/else; let [rec] f x y = e [in e]; fun x y -> e; try e with _ ->
+-   e (or "with m ->" to see the message); application by juxtaposition;
++   e (or "with x ->" to have the exception); application by juxtaposition;
+    parentheses.  Top-level lets extend the session.
+ 
+    Two ways in, one session: typing at the UART (echo, backspace), and UDP
+@@ -545,7 +545,7 @@
+   | Fun of string * expr
+   | App of expr * expr
+   | Let of bool * string * expr * expr    (* rec?, name, bound, body *)
+-  | Try of expr * string * expr           (* try e with x -> e: x names the message *)
++  | Try of expr * string * expr           (* try e with x -> e: x names the exception *)
+   | Tuple of expr list
+   (* a constructor and its arguments: [] and :: are the list ones, which the
+      parser writes for [] and for x :: xs and [a; b; c] *)
+@@ -782,7 +782,7 @@
+               | Err e -> Err e
+               | Ok (b, rest3) -> Ok (If (c, a, b), rest3))
+            | _ -> Ok (If (c, a, Int 0), rest))
+-  (* try e with _ -> e2, or "with x -> e2" to bind the failure's message:
++  (* try e with _ -> e2, or "with x -> e2" to bind the exception, x : exn:
+      an error anywhere in e -- division by zero, an unbound name, a bad
+      operand -- gives e2 instead.  The machine's own exceptions are what
+      this is built on: see io/exc.ml. *)
+@@ -1010,7 +1010,10 @@
+       | TId a :: r when not (keyword a) && not (is_ctor a) -> (Some a, r)
+       | TSym a :: r when string_equal a "_" -> (None, r)
+       | _ -> (None, rest) in
+-    (match expect rest "->" with
++    (match (match arg with
++            | Some v when not (string_equal v "_") && (string_equal c "Match_failure" || string_equal c "Assert_failure") ->
++              Err (c ^^ " _: its argument is not a string, and cannot be named here")
++            | _ -> expect rest "->") with
+      | Err e -> Err e
+      | Ok rest ->
+        match parse_seq rest with
+@@ -1932,7 +1935,7 @@
+      | Err m -> Err m
+      | Ok tb ->
+        let henv = if string_equal name "_" then env
+-                  else (name, Forall ([], TString)) :: env in
++                  else (name, Forall ([], TCon ("exn", []))) :: env in
+        match infer henv handler with
+        | Err m -> Err m
+        | Ok th -> match unify tb th with Err m -> Err m | Ok () -> Ok tb)
+@@ -2061,7 +2064,15 @@
+     let rec go l = match l with
+       | [] -> Ok (TCon ("exn", []))
+       | a :: r -> (match infer env a with Err m -> Err m | Ok _ -> go r) in
+-    go args
++    (match args with
++     | [] when not_b (exn_has_arg c) -> go args
++     | [a] when string_equal c "Failure" || string_equal c "Invalid_argument" || string_equal c "Sys_error" ->
++       (* a handler reads it as a string *)
++       (match infer env a with
++        | Err m -> Err m
++        | Ok ta -> match unify TString ta with Err m -> Err m | Ok () -> go [])
++     | _ :: _ when string_equal c "Match_failure" || string_equal c "Assert_failure" -> go args
++     | _ -> Err (c ^^ " is used with the wrong number of arguments"))
+   | Con (c, args) ->
+     (match ctor_types c with
+      | Err m -> Err m

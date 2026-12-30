@@ -9,7 +9,7 @@ attribute [local irreducible] St.emit
 
 variable {F : Mem} {ap : Val → List Val → Store → Res} {N : Nat} {P : Nat → Spec → Prop}
 
-theorem Ends.ret {Q : Val → Store → Spec → Prop} {k : Nat} {r : Res} (h : Ends F P N Q k r) : Ends F P N Q k (r.bind .val) := by cases r <;> exact h
+theorem Ends.ret {Q : Ans → Store → Spec → Prop} {k : Nat} {r : Res} (h : Ends F P N Q k r) : Ends F P N Q k (r.bind .val) := by cases r <;> exact h
 
 /-- Agreement for a part of the code, whose own pending operands are among those of the whole. -/
 theorem AgreeH.part {u v : St} {a b a' b' : Nat} (h : AgreeH F u a b) (l1 : a ≤ a') (l2 : b' ≤ b) (c : ∀ w, a' ≤ w → w < b' → u.code w = v.code w)
@@ -25,18 +25,18 @@ theorem Items.sub {Γ : Ctx} {u v : St} {a a' : Nat} (h : Items F Γ u a) (l : a
 theorem int_ok (n : BitVec 31) : Correct F ap N (.int n) := by
   intro Γ cap tl env s t h w ag it W x σ ρ μ k P K hx O E T D
   simp only [comp] at h; cases h
-  exact Must.const w n _ rfl ag hx fun j y hj hy => D j y hj (.inl ⟨W, _, hy, rfl, ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _⟩, O.set_accu (G.int n)⟩)
+  exact Must.const w n _ rfl ag hx fun j y hj hy => D j y hj (.inl ⟨W, _, hy, rfl, ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _, rfl⟩, O.set_accu (G.int n)⟩)
 theorem bool_ok (b : Bool) : Correct F ap N (.bool b) := by
   intro Γ cap tl env s t h w ag it W x σ ρ μ k P K hx O E T D
   simp only [comp] at h; cases h
   exact Must.const w (if b then 1 else 0) (if b then 1 else 0) (by cases b <;> rfl) ag hx fun j y hj hy =>
-    D j y hj (.inl ⟨W, _, hy, rfl, ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _⟩, O.set_accu (G.int _)⟩)
+    D j y hj (.inl ⟨W, _, hy, rfl, ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _, rfl⟩, O.set_accu (G.int _)⟩)
 
 theorem variable_ok (z : String) (hz : z ≠ "") : Correct F ap N (.var z) := by
   intro Γ cap tl env s t h w ag it W x σ ρ μ k P K hx O E T D
   simp only [comp] at h
   have go : ∀ v, Means Γ ρ μ z v → Ends F P N (Fin F tl K t W σ) k (.val v μ) → Must F P k x := fun v m D =>
-    var_ok h w ag hx O E rfl hz m fun j y a hj hy r O => D j y hj (.inl ⟨W, _, hy, r, ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _⟩, O⟩)
+    var_ok h w ag hx O E rfl hz m fun j y a hj hy r O => D j y hj (.inl ⟨W, _, hy, r, ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _, rfl⟩, O⟩)
   simp only [evalE] at D
   cases l : ρ.lookup z with
   | some v => rw [l] at D; exact go v (.inl l) D
@@ -115,6 +115,10 @@ theorem ite_ok {c a b : Expr} (hc : Correct F ap N c) (ha : Correct F ap N a) (h
   | clo _ _ _ _ _ => exact D.elim
   | pap _ _ _ _ _ _ => exact D.elim
   | block _ _ => exact D.elim
+  | exn _ => exact D.elim
+  | str _ => exact D.elim
+  | arr _ _ => exact D.elim
+  | bytes _ _ => exact D.elim
   | bool b' =>
     have gt : ∀ {x : Nat} {z : Int}, s.fz ≤ x → x < t.fz → (∀ it, it ∈ t.pending → it.pos ≠ x) → t.code x = z → F.get x = some (word z) := fun u1 u2 u3 u4 => by rw [ag _ u1 u2 u3, u4]
     refine .step (ifnot_step (t := s3.cp + 2) (gt (by omega) (by omega) (fun it h => (hol it h).1) o1) (gt (by omega) (by omega) (fun it h => (hol it h).2.1) p1) b' rv) ?_
@@ -163,7 +167,7 @@ theorem letin_ok (z : String) {a b : Expr} (ha : Correct F ap N a) (hb : Correct
       by_cases c : y = z
       · exact .inr c
       · exact .inl ⟨u, c⟩
-  refine hb Γ cap tl _ _ s2 c2 x2.wf ((a1.right x2.le).left x4) ((i1.right x2.le).left x4) W1 y2 τ.push _ μ j2 P K hy2 (O1.push p) E2 (((T.kept kp).kept kq).names (by simp)) ((D.later hj2).ret.bind fun u μ j3 y3 hj3 hy3 D => ?_)
+  refine hb Γ cap tl _ _ s2 c2 x2.wf ((a1.right x2.le).left x4) ((i1.right x2.le).left x4) W1 y2 τ.push _ μ j2 P K hy2 (O1.push p) E2 (((T.kept kp).kept kq).names (by simp)) ((D.later hj2).ret.bind (fun u μ j3 y3 hj3 hy3 D => ?_) (Fin.up (kp.trans kq)))
   rcases hy3 with ⟨W2, υ, hy3, ru, kr, O2⟩ | h
   · have hsr := kr.sp
     have hadd : (υ.sp + BitVec.ofNat 15 1).toNat = υ.sp.toNat + 1 := add_nat (by omega)
@@ -217,7 +221,7 @@ theorem while_ok {c b : Expr} (hc : Correct F ap N c) (hb : Correct F ap N b) : 
       · have := hs it hi; omega
   · refine while_loop (exit_ := s4.cp + 2) (N := N) (fc := evalE ap N Γ c ρ) (fb := evalE ap N Γ b ρ) (Q := Fin F tl K _ W σ) x2.wf x4.wf ?_ ?_ ((q2.right l2).words x2.wf.holes) ((q4.right l4).words x4.wf.holes)
       (gt (by omega) (by omega) (fun it h => (hol it h).1) o1) (gt (by omega) (by omega) (fun it h => (hol it h).2.1) p1) (gt (by omega) (by omega) (fun it h => (hol it h).2.2.1) o2)
-      (gt (by omega) (by omega) (fun it h => (hol it h).2.2.2) p2) ?_ N (Nat.le_refl _) W σ μ j P rm (.refl _ _) O (D.later hj)
+      (gt (by omega) (by omega) (fun it h => (hol it h).2.2.2) p2) Fin.passes ?_ N (Nat.le_refl _) W σ μ j P rm (.refl _ _) O (D.later hj)
     · intro W' τ μ k P rm kp O D
       exact hc Γ cap false env s.here s2 h2 e1.wf (short (by rw [f1]; exact q2) l2') i2 W' _ τ ρ μ k P K ((at_none n1).2 ⟨by rw [c1], rm⟩) O ((E.sub fun x h => .inl h).kept kp) .no
         (D.imp fun v μ y h => h.resolve_right fun h => by cases h.1)
@@ -250,6 +254,10 @@ theorem field_ok (f : String) {a : Expr} (ha : Correct F ap N a) : Correct F ap 
     | clo _ _ _ _ _ => exact D.elim
     | pap _ _ _ _ _ _ => exact D.elim
     | block _ _ => exact D.elim
+    | exn _ => exact D.elim
+    | str _ => exact D.elim
+    | arr _ _ => exact D.elim
+    | bytes _ _ => exact D.elim
     | ref l =>
       simp only at D
       cases hv : μ.cells l i with
@@ -258,7 +266,7 @@ theorem field_ok (f : String) {a : Expr} (ha : Correct F ap N a) : Correct F ap 
         rw [hv] at D
         obtain ⟨b, e, ob⟩ := rv
         obtain ⟨m1, m2, m3⟩ := O1.mem b _ ob
-        obtain ⟨hi, z, hz, r⟩ := m3 i u hv
+        obtain ⟨hi, z, hz, r⟩ := m3.2 i u hv
         have st := getfield_step (F := F) (c := s1.cp) (σ := τ) (a := b) (i := i) (n := n) (v := z) (by
           rcases code with ⟨u1, u2, rfl⟩ | ⟨u0, u1, rfl⟩
           · exact .inl ⟨by rw [ax _ (Nat.le_refl _) (by omega), u1], by rw [ax _ (by omega) (by omega), u2], rfl⟩
@@ -290,7 +298,7 @@ theorem setfield_ok (f : String) {a v : Expr} (ha : Correct F ap N a) (hv : Corr
     have kq := Kept.push (W := W1) p
     have hsp := kp.sp; have hsq := kq.sp
     refine ha Γ cap false _ _ s2 h2 xp.wf ((a1.right xp.le).left A.ext) ((i1.right xp.le).left A.ext) W1 y2 τ.push ρ μ j2 P K hy2 (O1.push p) (((E.sub fun x h => .inl h).kept kp).kept kq) .no
-      ((D.later hj2).bind fun r μ j3 y3 hj3 hy3 D => ?_)
+      ((D.later hj2).bind (fun r μ j3 y3 hj3 hy3 D => ?_) (Fin.up (kp.trans kq)))
     rcases hy3 with ⟨W2, υ, hy3, rr, kr, O2⟩ | ⟨h, _⟩
     case inr => cases h
     have hsr := kr.sp
@@ -302,6 +310,10 @@ theorem setfield_ok (f : String) {a v : Expr} (ha : Correct F ap N a) (hv : Corr
     | clo _ _ _ _ _ => exact D.elim
     | pap _ _ _ _ _ _ => exact D.elim
     | block _ _ => exact D.elim
+    | exn _ => exact D.elim
+    | str _ => exact D.elim
+    | arr _ _ => exact D.elim
+    | bytes _ _ => exact D.elim
     | ref l =>
       simp only at D
       cases ho : μ.cells l i with
@@ -310,7 +322,7 @@ theorem setfield_ok (f : String) {a v : Expr} (ha : Correct F ap N a) (hv : Corr
         rw [ho] at D; simp only [Option.isSome_some, if_true] at D
         obtain ⟨b, e, ob⟩ := rr
         obtain ⟨m1, m2, m3⟩ := O2.mem b _ ob
-        obtain ⟨hi, z, hz, _⟩ := m3 i old ho
+        obtain ⟨hi, z, hz, _⟩ := m3.2 i old ho
         have st := setfield_step (F := F) (c := s2.cp) (σ := υ) (a := b) (i := i) (n := n) (v := z) (by
           rcases code with ⟨u1, u2, rfl⟩ | ⟨u0, u1, rfl⟩
           · exact .inl ⟨by rw [ax _ (Nat.le_refl _) (by omega), u1], by rw [ax _ (by omega) (by omega), u2], rfl⟩
@@ -332,29 +344,32 @@ theorem setfield_ok (f : String) {a v : Expr} (ha : Correct F ap N a) (hv : Corr
             exact e (by have := congrArg (· + cellAt b i) this; simpa [BitVec.sub_add_cancel] using this)
         have O3 : Ok F W2 (μ.set l i u) ω := by
           refine write_ok O2 m1 m2.1 hi hz gy w1 (by rw [← hω]) (by rw [← hω]) (by rw [← hω]) (by rw [← hω]; exact G.int 0) (by rw [← hω]; exact O2.env)
-            (fun i' h h' => by rw [w2] at h; rw [← hω]; exact O2.stk (by omega) h') rfl rfl fun c o hc hh => ?_
+            (fun i' h h' => by rw [w2] at h; rw [← hω]; exact O2.stk (by omega) h') rfl rfl (O2.set_apart ob) fun c o hc _ hh => ?_
           by_cases ne : c = b
           · subst ne; rw [ob] at hc; cases hc
-            intro i' v' hv'
+            refine ⟨m3.1, fun i' v' hv' => ?_⟩
             simp only [Store.set] at hv'
             by_cases q : i' = i
             · subst q; rw [if_pos (by simp)] at hv'; cases hv'
               exact ⟨hi, _, by rw [val, if_pos rfl], top⟩
             · rw [if_neg fun h => q h.2] at hv'
-              obtain ⟨g1, z', g2, g3⟩ := m3 i' v' hv'
+              obtain ⟨g1, z', g2, g3⟩ := m3.2 i' v' hv'
               exact ⟨g1, z', by rw [val, if_neg fun h => q (O2.cell_ne m1 m1 g1 hi h).2]; exact g2, g3⟩
           · have := hh ne
             cases o with
-            | cell l' =>
-              have nl : l' ≠ l := fun h => ne (O2.inj c b l (h ▸ hc) ob)
-              intro i' v' hv'
+            | cell l' k' =>
+              have nl : l' ≠ l := fun h => ne (O2.inj c b l _ _ (h ▸ hc) ob)
+              refine ⟨this.1, fun i' v' hv' => ?_⟩
               simp only [Store.set] at hv'
               rw [if_neg fun h => nl h.1] at hv'
-              exact this i' v' hv'
+              exact this.2 i' v' hv'
             | clo _ _ _ _ => exact this
             | pap _ _ _ _ => exact this
             | data _ _ => exact this
-        have kf : Kept 0 W σ W2 ω := Kept.pop (m := 0) (n := 1) (kp.trans (kq.trans kr)) (by rw [w2]; exact hadd) (by rw [← hω]) (by rw [← hω]) (by rw [← hω])
+            | exn _ => exact this
+            | str _ => exact this
+            | bytes _ _ => exact this
+        have kf : Kept 0 W σ W2 ω := Kept.pop (m := 0) (n := 1) (kp.trans (kq.trans kr)) (by rw [w2]; exact hadd) (by rw [← hω]) (by rw [← hω]) (by rw [← hω]) (by rw [← hω])
         refine D _ _ (by omega) (.inl ⟨W2, ω, A.at.2 ⟨by rw [A.cp], ?_⟩, by rw [← hω]; rfl, kf, O3⟩)
         have rm4 : 256 ≤ υ.sp.toNat := rm4
         show 256 ≤ ω.sp.toNat; rw [w2, hadd]; omega
@@ -418,7 +433,7 @@ theorem for_ok (z : String) (up : Bool) {lo hi b : Expr} (hl : Correct F ap N lo
   have kq := Kept.push (W := W1) p
   have hsp := kp.sp; have hsq := kq.sp
   have a1 := a1.right xp.le; have i1 := i1.right xp.le
-  refine hh Γ cap false _ _ sb h2 xp.wf (a1.left eb') (i1.left eb') W1 y1 τ.push ρ μ j1 P K hy1 (O1.push p) (((E.sub fun x h => .inr (.inl h)).kept kp).kept kq) .no ((D.later hj1).bind fun u μ j2 y2 hj2 hy2 D => ?_)
+  refine hh Γ cap false _ _ sb h2 xp.wf (a1.left eb') (i1.left eb') W1 y1 τ.push ρ μ j1 P K hy1 (O1.push p) (((E.sub fun x h => .inr (.inl h)).kept kp).kept kq) .no ((D.later hj1).bind (fun u μ j2 y2 hj2 hy2 D => ?_) (Fin.up (kp.trans kq)))
   rcases hy2 with ⟨W2, υ, hy2, ru, kr, O2⟩ | ⟨h, _⟩
   case inr => cases h
   have a2 := a1.right xb.le; have i2 := i1.right xb.le
@@ -434,6 +449,10 @@ theorem for_ok (z : String) (up : Bool) {lo hi b : Expr} (hl : Correct F ap N lo
   | clo _ _ _ _ _ => exact D.elim
   | pap _ _ _ _ _ _ => exact D.elim
   | block _ _ => exact D.elim
+  | exn _ => exact D.elim
+  | str _ => exact D.elim
+  | arr _ _ => exact D.elim
+  | bytes _ _ => exact D.elim
   | int l0 =>
   cases u with
   | bool _ => exact D.elim
@@ -441,6 +460,10 @@ theorem for_ok (z : String) (up : Bool) {lo hi b : Expr} (hl : Correct F ap N lo
   | clo _ _ _ _ _ => exact D.elim
   | pap _ _ _ _ _ _ => exact D.elim
   | block _ _ => exact D.elim
+  | exn _ => exact D.elim
+  | str _ => exact D.elim
+  | arr _ _ => exact D.elim
+  | bytes _ _ => exact D.elim
   | int hh0 =>
   simp only at D
   have lτ : τ.sp.toNat ≤ 2 ^ 15 - 1 := by omega
@@ -491,7 +514,7 @@ theorem for_ok (z : String) (up : Bool) {lo hi b : Expr} (hl : Correct F ap N lo
   have I1 := I0.on kt lτ
   refine .step (ifnot_step (t := (((s4.test 122).br 86).bump (if up then 1 else -1)).cp + 2) (gt (by omega) (by omega) (fun it h => (hol it h).1) o1) (gt (by omega) (by omega) (fun it h => (hol it h).2.1) p1) _ ev1) ?_
   have loopR := for_loop (F := F) (P := P) (N := N) (h := hh0) (W := W1) (base := τ) (up := up) (s4 := s4) (t := s4) (top := ((sb.emit 9).test (if up then 124 else 126)).cp + 2) (exit_ := (((s4.test 122).br 86).bump (if up then 1 else -1)).cp + 2)
-    (fb := fun i => evalE ap N Γ b ((z, .int i) :: ρ)) (Q := Fin F tl K ((((s9.emit 19).emit 2).emit 103).emit 0) W σ) lτ x4.wf ?_ ?_ ?_ fin
+    (fb := fun i => evalE ap N Γ b ((z, .int i) :: ρ)) (Q := Fin F tl K ((((s9.emit 19).emit 2).emit 103).emit 0) W σ) lτ x4.wf ?_ ?_ ?_ (Fin.passes.kept kp) fin
   · -- how the loop starts
     have D := D.later (k' := j4 + 1 + 1) (by omega)
     unfold forLoop at D

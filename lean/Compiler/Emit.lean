@@ -175,6 +175,11 @@ def freeIn : Expr → List String → List String → List String
   | .record fs, bound, acc => freeFields fs bound acc
   | .update a fs, bound, acc => freeFields fs bound (freeIn a bound acc)
   | .match a arms, bound, acc => freeArms arms bound (freeIn a bound acc)
+  | .exn _, _, acc => acc
+  | .raise a, bound, acc | .exnIs _ a, bound, acc | .exnArg a, bound, acc => freeIn a bound acc
+  | .str _, _, acc => acc
+  | .arr es, bound, acc | .prim _ es, bound, acc => freeArgs es bound acc
+  | .tryw a x h, bound, acc => freeIn h (x :: bound) (freeIn a bound acc)
 def freeArgs : List Expr → List String → List String → List String
   | [], _, acc => acc
   | a :: r, bound, acc => freeArgs r bound (freeIn a bound acc)
@@ -291,6 +296,26 @@ def blockParts (tag : Nat) : List Part → St → Option St
     let s ← pushParts r s
     let s ← p r.length s
     some (mkBlock (r.length + 1) tag s)
+
+/-! ### Primitives: comp_prim -/
+
+/-- The primitive's number in the machine's table of C functions. -/
+def Prim.num : Prim → Nat
+  | .strlen => 278 | .strget => 347 | .streq => 346 | .arrlen => 0 | .arrget => 13 | .arrset => 15 | .make => 241 | .create => 82 | .bget | .bset | .same => 0
+/-- The primitives that are one opcode: VECTLENGTH, GETBYTESCHAR, SETBYTESCHAR. -/
+def Prim.one : Prim → Option Nat
+  | .arrlen => some 79 | .bget => some 82 | .bset => some 83 | _ => none
+/-- That, or C_CALL1, 2 or 3; or nothing at all. -/
+def primCode (p : Prim) (s : St) : St := match p.one with
+  | some k => s.emit k
+  | none => if p = .same then s else (s.emit (92 + p.arity : Nat)).emit p.num
+/-- The first argument goes into the accumulator, the others on the stack, last first. -/
+def primParts (p : Prim) : List Part → St → Option St
+  | [], _ => none
+  | q :: r, s => do
+    let s ← pushParts r s
+    let s ← q r.length s
+    some (primCode p s)
 
 /-! ### match
 
@@ -540,6 +565,28 @@ def comp (Γ : Ctx) (cap : List String) (t : Bool) (env : List String) (e : Expr
       let s := fill base (fun j => place (firstArm Γ j 0 pats)) 0 (c + b) s
       let s := patches l.ends fin s
       some ((s.emit 19).emit 1)
+  | .exn k => some ((s.emit 53).emit k)
+  | .raise a => (comp Γ cap false env a s).map (·.emit 91)
+  | .tryw a x h => do
+    let s1 := s.br 89
+    let s2 ← comp Γ cap false ("" :: "" :: "" :: "" :: env) a s1
+    let s3 := (s2.emit 90).br 84
+    let s4 := s3.here.patch (s.cp + 1) s3.cp
+    if x = "_" then do
+      let s5 ← comp Γ cap false env h s4
+      some (s5.here.patch ((s2.emit 90).cp + 1) s5.cp)
+    else do
+      let s5 ← comp Γ cap false (x :: env) h (s4.emit 9)
+      let s6 := (s5.emit 19).emit 1
+      some (s6.here.patch ((s2.emit 90).cp + 1) s6.cp)
+  | .exnIs k a => do
+    let s ← comp Γ cap false env a s
+    let s := if exnHasArg k then (s.emit 71).emit 0 else s
+    some ((((s.emit 9).emit 53).emit k).emit 121)
+  | .exnArg a => (comp Γ cap false env a s).map fun s => (s.emit 71).emit 1
+  | .str v => (Γ.lits.lookup v).map fun (k : Nat) => (s.emit 53).emit k
+  | .arr es => if es = [] then some (s.emit 58) else blockParts 0 (compParts Γ cap env es) s      -- ATOM0
+  | .prim p es => if es.length = p.arity then primParts p (compParts Γ cap env es) s else none
 
 /-- comp_match_chain: the arms, each after the tests of those before it. -/
 def compChain (Γ : Ctx) (cap : List String) (t : Bool) (env : List String) (arms : List (Pat × Option Expr × Expr)) (ends : List Nat) (s : St) : Option (St × List Nat) :=
@@ -653,6 +700,12 @@ def Expr.ok : Expr → Prop
   | .record fs => okFields fs
   | .update a fs => a.ok ∧ okFields fs
   | .match a arms => a.ok ∧ okArms arms
+  | .exn _ => True
+  | .raise a | .exnIs _ a | .exnArg a => a.ok
+  | .str _ => True
+  | .arr es => okArgs es ∧ es.length < 65536
+  | .prim _ es => okArgs es
+  | .tryw a x h => a.ok ∧ h.ok ∧ (x = "_" → "_" ∉ freeIn h [] [])      -- `_` is no variable
 def okArgs : List Expr → Prop
   | [] => True
   | a :: r => a.ok ∧ okArgs r

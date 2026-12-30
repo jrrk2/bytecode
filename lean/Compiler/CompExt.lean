@@ -44,6 +44,7 @@ theorem op_plain (o : Op2) : Plain (opcode o) ∧ nops (opcode o) = 0 := by
   · cases b <;> (refine ⟨?_, rfl⟩; simp only [Plain, opcode]; omega)
   · cases c <;> (refine ⟨?_, rfl⟩; simp only [Plain, opcode]; omega)
 
+theorem plain_exn : Plain 89 ∧ Plain 90 ∧ Plain 91 := by simp only [Plain]; omega
 theorem plain_br : Plain 86 ∧ Plain 84 ∧ Plain 122 ∧ Plain 123 ∧ Plain 124 ∧ Plain 126 ∧ Plain 127 ∧ Plain 20 ∧ Plain 57 := by
   simp only [Plain]; omega
 
@@ -53,20 +54,20 @@ theorem patch_ext {s t : St} (h : Ext s t) (n : t.tent = none) {a b : Nat} (ha :
   exact ⟨w, by rw [f]; exact h.le, fun x hx => by simp only [patch]; rw [upd_other (by omega)]; exact h.same x hx, by
     obtain ⟨l, e, g⟩ := h.new; exact ⟨l, e, fun it hi => by rw [f]; exact g it hi⟩⟩
 
-/-- The pieces of an `if`, and what each leaves alone. -/
-structure IfParts (s s1 s2 s3 s4 s5 s6 s7 : St) (p1 p2 : Nat) : Prop where
+/-- The pieces of an `if` (`m` is BRANCHIFNOT), or of a `try` (it is PUSHTRAP), and what each leaves alone. -/
+structure IfParts (s s1 s2 s3 s4 s5 s6 s7 : St) (p1 p2 : Nat) (m : Nat := 86) : Prop where
   c : Ext s s1
-  br1 : Adds s1 s2 2 ∧ s2.code s1.cp = (86 : Nat) ∧ p1 = s1.cp + 1
+  br1 : Adds s1 s2 2 ∧ s2.code s1.cp = m ∧ p1 = s1.cp + 1
   a : Ext s2 s3
   br2 : Adds s3 s4 2 ∧ s4.code s3.cp = (84 : Nat) ∧ p2 = s3.cp + 1
   e5 : s5 = s4.here.patch p1 s4.cp
   b : Ext s5 s6
   e7 : s7 = s6.here.patch p2 s6.cp
 
-theorem IfParts.facts {s s1 s2 s3 s4 s5 s6 s7 : St} {p1 p2 : Nat} (h : IfParts s s1 s2 s3 s4 s5 s6 s7 p1 p2) (h2 : s2.pending = s1.pending) (h4 : s4.pending = s3.pending) :
+theorem IfParts.facts {s s1 s2 s3 s4 s5 s6 s7 : St} {p1 p2 m : Nat} (h : IfParts s s1 s2 s3 s4 s5 s6 s7 p1 p2 m) (h2 : s2.pending = s1.pending) (h4 : s4.pending = s3.pending) :
     WF s5 ∧ s5.tent = none ∧ s5.cp = s3.cp + 2 ∧ s5.fz = s3.cp + 2 ∧ Ext s s7 ∧ s7.tent = none ∧ s7.cp = s6.cp ∧ s7.fz = s6.cp ∧ s6.fz ≤ s6.cp ∧
     s1.fz ≤ s1.cp ∧ s2.fz = s1.cp + 2 ∧ s2.cp = s1.cp + 2 ∧ s2.fz ≤ s3.fz ∧ s3.fz ≤ s3.cp ∧ s5.fz ≤ s6.fz ∧
-    (∀ w, w < s1.cp → s7.code w = s1.code w) ∧ s7.code s1.cp = (86 : Nat) ∧ s7.code (s1.cp + 1) = ((s3.cp + 2 : Nat) : Int) - (s1.cp + 1 : Nat) ∧
+    (∀ w, w < s1.cp → s7.code w = s1.code w) ∧ s7.code s1.cp = m ∧ s7.code (s1.cp + 1) = ((s3.cp + 2 : Nat) : Int) - (s1.cp + 1 : Nat) ∧
     (∀ w, s2.cp ≤ w → w < s3.cp → s7.code w = s3.code w) ∧ s7.code s3.cp = (84 : Nat) ∧ s7.code (s3.cp + 1) = (s6.cp : Int) - (s3.cp + 1 : Nat) ∧
     (∀ w, s5.fz ≤ w → s7.code w = s6.code w) ∧
     (∃ la lb, s7.pending = lb ++ (la ++ s1.pending) ∧ s3.pending = la ++ s1.pending ∧ s6.pending = lb ++ s3.pending ∧
@@ -511,6 +512,35 @@ theorem pushParts_ext : ∀ {ps : List Part} {s t : St}, (∀ p, p ∈ ps → Pa
     have x1 := pushParts_ext (fun p hp => a p (List.mem_cons_of_mem _ hp)) h1 w
     have x2 := a p (List.mem_cons_self ..) _ _ _ h2 x1.wf
     exact x1.trans (x2.trans (push_ext x2.wf).1)
+theorem plain_prim : Plain 58 ∧ Plain 79 ∧ Plain 82 ∧ Plain 83 := by simp only [Plain]; omega
+
+theorem prim_adds {s : St} (w : WF s) (p : Prim) (ne : p ≠ .same) : ∃ k, Adds s (primCode p s) k ∧ (primCode p s).pending = s.pending ∧
+    ((∃ m, p.one = some m ∧ k = 1 ∧ (primCode p s).code s.cp = (m : Nat)) ∨
+     (p.one = none ∧ k = 2 ∧ (primCode p s).code s.cp = (92 + p.arity : Nat) ∧ (primCode p s).code (s.cp + 1) = p.num)) := by
+  unfold primCode
+  cases c : p.one with
+  | some m =>
+    have A := adds0 (m := m) w (by cases p <;> cases c <;> simp only [plain_prim]) (by cases p <;> cases c <;> rfl)
+    exact ⟨1, A.1, by simp, .inl ⟨m, rfl, rfl, A.2⟩⟩
+  | none =>
+    simp only [if_neg ne]
+    have A := adds1 (m := 92 + p.arity) w (by cases p <;> simp only [Plain, Prim.arity] <;> omega) (by cases p <;> rfl) p.num
+    exact ⟨2, A.1, by simp, .inr ⟨trivial, rfl, A.2.1, A.2.2⟩⟩
+theorem primCode_same (s : St) : primCode .same s = s := rfl
+
+theorem primParts_ext {ps : List Part} {q : Prim} {s t : St} (a : ∀ p, p ∈ ps → PartExt p) (h : primParts q ps s = some t) (w : WF s) : Ext s t := by
+  cases ps with
+  | nil => cases h
+  | cons p r =>
+    simp only [primParts, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    obtain ⟨s1, h1, s2, h2, h3⟩ := h; cases h3
+    have x1 := pushParts_ext (fun p hp => a p (List.mem_cons_of_mem _ hp)) h1 w
+    have x2 := a p (List.mem_cons_self ..) _ _ _ h2 x1.wf
+    by_cases e : q = .same
+    · subst e; exact x1.trans x2
+    obtain ⟨k, A, _⟩ := prim_adds x2.wf q e
+    exact x1.trans (x2.trans A.ext)
+
 theorem blockParts_ext {ps : List Part} {tag : Nat} {s t : St} (a : ∀ p, p ∈ ps → PartExt p) (h : blockParts tag ps s = some t) (w : WF s) : Ext s t := by
   cases ps with
   | nil => cases h; exact const_ext w 0
@@ -1188,6 +1218,58 @@ theorem comp_ext : ∀ (e : Expr) {cap : List String} {tl : Bool} {env : List St
       simp only [List.append_nil] at e1 e2
       have y := (SwitchEnd.facts x2.wf hc (l := l) (s2 := s3) (first := fun j => firstArm Γ j 0 (arms.map (·.1))) (isOpen := (List.range (c + b)).any (fun j => (firstArm Γ j 0 (arms.map (·.1))).isNone) || l.pend.any (·.1.isNone)) ⟨x3.ext, (by rw [A.cp]; omega : (switch c b (s1.emit 9)).cp - (c + b) = (s1.emit 9).cp + 2), rfl, fun _ => rfl, rfl⟩ (by rw [e1, e2]; exact nd) (by rw [e1, e2]; exact hr)).1
       exact x1.trans (x2.trans (y.trans (pop_ext y.wf 1)))
+  | .exn k, cap, tl, env, s, t, h, w => by simp only [comp] at h; cases h; exact global_ext w k
+  | .raise a, cap, tl, env, s, t, h, w => by
+    simp only [comp, Option.map_eq_some_iff] at h
+    obtain ⟨s1, h1, rfl⟩ := h
+    have x1 := comp_ext a h1 w
+    exact x1.trans (adds0 x1.wf plain_exn.2.2 rfl).1.ext
+  | .tryw a x h', cap, tl, env, s, t, h, w => by
+    simp only [comp, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    obtain ⟨s2, h2, h⟩ := h
+    have a1 := br_adds w plain_exn.1 rfl
+    have x2 := comp_ext a h2 a1.1.ext.wf
+    have x3 := x2.trans (adds0 x2.wf plain_exn.2.1 rfl).1.ext
+    have a2 := br_adds x3.wf plain_br.2.1 rfl
+    have x4 := here_ext a2.1.ext.wf
+    have x5 := patch_wf x4.1.wf x4.2.1 (s.cp + 1) ((s2.emit 90).br 84).cp
+    split at h <;> simp only [Option.bind_eq_some_iff] at h
+    · obtain ⟨s5, h5, h6⟩ := h
+      have x6 := comp_ext h' h5 x5.1
+      exact (IfParts.facts ⟨.refl w, ⟨a1.1, a1.2, rfl⟩, x3, ⟨a2.1, a2.2, rfl⟩, rfl, x6, (Option.some.inj h6).symm⟩ (by simp) (by simp)).2.2.2.2.1
+    · obtain ⟨s5, h5, h6⟩ := h
+      have y := (push_ext x5.1).1
+      have x6 := comp_ext h' h5 y.wf
+      exact (IfParts.facts ⟨.refl w, ⟨a1.1, a1.2, rfl⟩, x3, ⟨a2.1, a2.2, rfl⟩, rfl, y.trans (x6.trans (pop_ext x6.wf 1)), (Option.some.inj h6).symm⟩ (by simp) (by simp)).2.2.2.2.1
+  | .exnIs k a, cap, tl, env, s, t, h, w => by
+    simp only [comp, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+    obtain ⟨s1, h1, h2⟩ := h; cases h2
+    have x1 := comp_ext a h1 w
+    have x2 : Ext s1 (if exnHasArg k then (s1.emit 71).emit 0 else s1) := by
+      split
+      · exact getfield_ext x1.wf 0
+      · exact .refl x1.wf
+    have x3 := (push_ext x2.wf).1
+    have x4 := global_ext x3.wf k
+    exact x1.trans (x2.trans (x3.trans (x4.trans (adds0 x4.wf (op_plain (.cmp .eq)).1 rfl).1.ext)))
+  | .exnArg a, cap, tl, env, s, t, h, w => by
+    simp only [comp, Option.map_eq_some_iff] at h
+    obtain ⟨s1, h1, rfl⟩ := h
+    have x1 := comp_ext a h1 w
+    exact x1.trans (getfield_ext x1.wf 1)
+  | .str v, cap, tl, env, s, t, h, w => by
+    simp only [comp, Option.map_eq_some_iff] at h
+    obtain ⟨k, _, rfl⟩ := h; exact global_ext w k
+  | .arr es, cap, tl, env, s, t, h, w => by
+    simp only [comp] at h
+    split at h
+    · cases h; exact (adds0 w plain_prim.1 rfl).1.ext
+    · exact blockParts_ext (compParts_ext es) h w
+  | .prim p es, cap, tl, env, s, t, h, w => by
+    simp only [comp] at h
+    split at h
+    · exact primParts_ext (compParts_ext es) h w
+    · cases h
 theorem compParts_ext : ∀ (es : List Expr) {cap env : List String}, ∀ p, p ∈ compParts Γ cap env es → PartExt p
   | [], cap, env, p, h => by simp only [compParts] at h; cases h
   | e :: r, cap, env, p, h => by

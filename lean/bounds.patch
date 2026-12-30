@@ -1,0 +1,45 @@
+--- a/ocaml4142_vm_rtl.sv	2026-12-30 07:40:06.355567076 +0000
++++ b/ocaml4142_vm_rtl.sv	2026-12-30 07:40:06.368724623 +0000
+@@ -2512,31 +2512,34 @@
+               next_state_after_mem <= S_VECTLENGTH_CALC;
+             end
+ 
+-            // GETSTRINGCHAR / GETBYTESCHAR: accu = the byte at Int_val sp[0]; pops it
++            // GETSTRINGCHAR / GETBYTESCHAR: accu = the byte at Int_val sp[0]; pops it.  OCaml leaves an index outside
++            // the string undefined here; this machine checks it, as caml_string_get does, and raises Invalid_argument.
+             GETSTRINGCHAR, GETBYTESCHAR:
+             if (!rd_phase) begin
+               stack_read_a(sp);  // index
+               hold_for_read();
+             end else begin
+-              temp_heap_addr <= Heap_index_of_ptr(accu) + 1 + st_rd_a[HEAP_AW+2:3];
+-              str_byte <= st_rd_a[2:1];
++              temp_base_ptr <= accu;
++              temp_index    <= Int_val(st_rd_a);
++              bound_next    <= S_STRGET_READ;
+               sp_d = sp + 1;
+-              state_d = S_STRGET_READ;
++              state_d = S_STRBOUND_HDR;
+             end
+ 
+-            // SETBYTESCHAR: accu.[Int_val sp[0]] <- Int_val sp[1]; pops both; accu = unit
++            // SETBYTESCHAR: accu.[Int_val sp[0]] <- Int_val sp[1]; pops both; accu = unit.  The index is checked, as caml_bytes_set's is.
+             SETBYTESCHAR:
+             if (!rd_phase) begin
+               stack_read_a(sp);  // index
+               stack_read_b(sp + 1);  // the char
+               hold_for_read();
+             end else begin
+-              temp_heap_addr <= Heap_index_of_ptr(accu) + 1 + st_rd_a[HEAP_AW+2:3];
+-              str_byte <= st_rd_a[2:1];
++              temp_base_ptr <= accu;
++              temp_index    <= Int_val(st_rd_a);
++              bound_next    <= S_BYTESET_RMW;
+               byte_value <= st_rd_b[8:1];
+               sp_d = sp + 2;
+               accu_d = VAL_UNIT;
+-              state_d = S_BYTESET_RMW;
++              state_d = S_STRBOUND_HDR;
+             end
+ 
+             // SETVECTITEM: accu.(Int_val sp[0]) <- sp[1]; pops both

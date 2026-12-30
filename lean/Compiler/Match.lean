@@ -29,10 +29,14 @@ theorem sub_cell (O : Ok F W μ σ) {w u : Val} {i : Nat} {x : Value} (r : VR W 
   | bool _ => cases h
   | clo _ _ _ _ _ => cases h
   | pap _ _ _ _ _ _ => cases h
+  | exn _ => cases h
+  | str _ => cases h
+  | arr _ _ => cases h
+  | bytes _ _ => cases h
   | ref l =>
     obtain ⟨a, e, o⟩ := r
     obtain ⟨m1, m2, m3⟩ := O.mem a _ o
-    obtain ⟨hi, y, hy, r⟩ := m3 i u h
+    obtain ⟨hi, y, hy, r⟩ := m3.2 i u h
     exact ⟨a, y, e, hy, r, O.fld o hi hy⟩
   | block t vs =>
     obtain ⟨a, e, o⟩ := r
@@ -97,6 +101,10 @@ theorem switch_step (O : Ok F W μ σ) {c0 c b j t : Nat} {v : Val} (hc : c < 65
   | ref _ => exact e.elim
   | clo _ _ _ _ _ => exact e.elim
   | pap _ _ _ _ _ _ => exact e.elim
+  | exn _ => exact e.elim
+  | str _ => exact e.elim
+  | arr _ _ => exact e.elim
+  | bytes _ _ => exact e.elim
   | int x =>
     obtain ⟨rfl, hx⟩ := e
     have ex : σ.accu = .int x := r
@@ -203,7 +211,7 @@ theorem constTest_ok {v u : Val} {tgt : Nat} {path : List Nat} {n m : BitVec 31}
   have sp1 : (({ σ with accu := a } : Spec).push.sp + 1).toNat = σ.sp.toNat := by rw [add_one (by omega)]; omega
   have kp : Kept 0 W σ W { ({ σ with accu := a } : Spec).push with accu := .int z, sp := ({ σ with accu := a } : Spec).push.sp + 1 } := by
     have := Kept.push (W := W) (σ := { σ with accu := a }) p
-    exact Kept.pop (m := 0) (n := 1) (W := W) (σ := σ) (τ := ({ σ with accu := a } : Spec).push) ⟨this.sp, this.extra, this.env, this.stack⟩ (by show (({ σ with accu := a } : Spec).push.sp + 1).toNat = _; rw [sp1]; omega) rfl rfl rfl
+    exact Kept.pop (m := 0) (n := 1) (W := W) (σ := σ) (τ := ({ σ with accu := a } : Spec).push) ⟨this.sp, this.extra, this.env, this.stack, this.trap⟩ (by show (({ σ with accu := a } : Spec).push.sp + 1).toNat = _; rw [sp1]; omega) rfl rfl rfl
   have O3 := O2.up (x := .int z) (sp := ({ σ with accu := a } : Spec).push.sp + 1) (G.int z) (by show ({ σ with accu := a } : Spec).push.sp.toNat ≤ _; rw [sp1]; omega)
   have rm5 : Room ({ ({ σ with accu := a } : Spec).push with accu := .int z, sp := ({ σ with accu := a } : Spec).push.sp + 1 } : Spec) := by
     have rm : 256 ≤ σ.sp.toNat := rm
@@ -252,7 +260,7 @@ theorem conTest_ok {v u : Val} {tgt : Nat} {path : List Nat} {c : Ctor} {s s0 s1
   refine Must.settle x0.wf hy (fun z h1 h2 => a0 z (by omega) h2) fun j2 hj2 rm => ?_
   have st := switch_step (c0 := s0.cp) (F := F) O1 c.small.1 c.small.2 (by rw [fx _ (by omega) (by omega) (by omega), k1]) (by rw [fx _ (by omega) (by omega) (by omega), k2]) (by rw [fx _ (by omega) (by omega) (by omega), k3 j hj]) ra e
   refine .step st ?_
-  have kp : Kept 0 W σ W { σ with accu := a } := ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _⟩
+  have kp : Kept 0 W σ W { σ with accu := a } := ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _, rfl⟩
   by_cases q : j = (if c.arity = 0 then c.idx else c.consts + c.idx)
   · rw [if_pos q] at hr ⊢
     exact g _ _ _ ⟨[], hr⟩ (by omega) ((at_none t3).2 ⟨by rw [c3], rm⟩) kp O1
@@ -271,6 +279,10 @@ theorem con_fit {c : Ctor} {q : String} (hk : Γ.ctors q = some c) {ps : List Pa
   | ref _ => cases h
   | clo _ _ _ _ _ => cases h
   | pap _ _ _ _ _ _ => cases h
+  | exn _ => cases h
+  | str _ => cases h
+  | arr _ _ => cases h
+  | bytes _ _ => cases h
   | int x =>
     simp only at h
     split at h
@@ -447,7 +459,7 @@ theorem var_bind {v u : Val} {cap env : List String} {n : Nat} {path : List Nat}
   have p : 0 < σ.sp.toNat := by have rm : 256 ≤ σ.sp.toNat := rm; omega
   have kp : Kept 1 W σ W ({ σ with accu := a } : Spec).push := by
     have := Kept.push (W := W) (σ := { σ with accu := a }) p
-    exact ⟨this.sp, this.extra, this.env, this.stack⟩
+    exact ⟨this.sp, this.extra, this.env, this.stack, this.trap⟩
   refine g j2 y2 _ 1 (by omega) rfl rfl hy2 kp (O1.push p) ?_
   exact (EnvOk.name (E.kept kp) z (by rw [push_top]; exact ra)).sub fun y h => by simpa using h
 

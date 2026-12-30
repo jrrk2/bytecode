@@ -61,14 +61,65 @@ def rec(d, t, env):   # let rec f n ... = if n <= 0 then ... else ... (f (n - 1)
 CT = {"t": [("A", ()), ("B", ("int",)), ("C", ("int", "bool")), ("D", ()), ("E", ("t", "int", "l"))], "l": [("[]", ()), ("::", ("int", "l"))], "o": [("None", ()), ("Some", ("s",))],
       "v": [("V0", ("int",)), ("V1", ("bool",)), ("V2", ("int", "l")), ("V3", ("t",)), ("V4", ("int", "int", "bool", "int", "int")), ("V5", (("tup", ("int", "bool")),)), ("V6", ("o",))]}
 RT = {"s": [("u", "int"), ("w", "bool")], "r": [("f%d" % i, x) for i, x in enumerate(["int", "bool", "l", "int", "s", "int"])]}
-DATA = list(CT) + list(RT) + [("tup", ("int", "bool")), ("tup", ("t", "int", "l")), ("tup", ("bool", "bool"))]
-def isdata(t): return t in CT or t in RT or (isinstance(t, tuple) and t[0] == "tup")
+ARR = [("arr", u) for u in ["int", "int", "bool", "str", ("arr", "int"), "t", "s"]]
+DATA = list(CT) + list(RT) + ARR + ["str", "str", "str", "by", "exn", ("tup", ("int", "bool")), ("tup", ("t", "int", "l")), ("tup", ("bool", "bool"))]
+def isdata(t): return t in ("exn", "str", "by") or t in CT or t in RT or (isinstance(t, tuple) and t[0] in ("tup", "arr"))
+# Strings and arrays, and the primitives for them
+TEXTS = [b"", b"a", b"abc", b"abcd", b"hello", b"index out of bounds", b"\\\n\xff\x00\"", b"abd"]
+def text():
+    s = random.choice(TEXTS); x = '"' + "".join("\\x%02x" % c if c < 32 or c > 126 or c in b'\\"' else chr(c) for c in s) + '"'
+    return "ST %d %s" % (len(s), " ".join(map(str, s))), x, x
+def index(d, env):
+    if random.random() < .75: k = random.randrange(6); return "I %d" % k, str(k), str(k)
+    return gen(min(d, 2), "int", env)
+def prim(p, f, a): g = lambda i: "(%s %s)" % (f, " ".join("(" + x[i] + ")" for x in a)); return "PM %s %d %s" % (p, len(a), " ".join(x[0] for x in a)), g(1), g(2)
+CAT = ("A 2 P 2 a b L n PM strlen 1 V a L m PM strlen 1 V b L r PM create 1 O + V n V m L _ U i I 0 O - V n I 1 PM bset 3 V r V i PM strget 2 V a V i "
+       "L _ U i I 0 O - V m I 1 PM bset 3 V r O + V n V i PM strget 2 V b V i PM same 1 V r %s %s")     # Concat.lean's
+def fresh_bytes(d, env):   # new bytes, some of them set
+    if random.random() < .04: k = random.choice([-1, 262140, 1073741823]); return prim("create", "cb", [("I %d" % k, "(%d)" % k, "(%d)" % k)])
+    k = random.choice([0, 1, 2, 3, 4, 5, 6, 8, 9]); x = random.choice("st"); e = prim("create", "cb", [("I %d" % k,) + (str(k),) * 2]); l = [change(d-1, x, random.randrange(k) if k and random.random() < .93 else far(k), [(x, "by")] + env) for _ in range(random.randrange(4))]
+    f = lambda i: "(let %s = %s in %s%s)" % (x, e[i], "".join(("ignore " if i == 1 else "") + y[i] + "; " for y in l), x)
+    return "L %s %s %s V %s" % (x, e[0], " ".join("L _ " + y[0] for y in l), x), f(1), f(2)
+def far(k): return random.choice([-1, k, k + 1, k + 4, 65536, 1073741823, -1073741824])   # outside k bytes
+def change(d, x, j, env): return prim("bset", "bset", [("V " + x, x, x), ("I %d" % j,) + (str(j),) * 2, gen(d, "int", env) if random.random() < .5 else (lambda c: ("I %d" % c,) + (str(c),) * 2)(random.randrange(97, 100))])
+def bytes_(d, env):   # those of some expression, one of them set if it is there
+    if d < 2 or random.random() < .5: return fresh_bytes(d, env)
+    x = random.choice("st"); a = gen(d-1, "by", env); j = random.randrange(5); q = change(d-2, x, j, [(x, "by")] + env)
+    if random.random() < .3: f = lambda i: "(let %s = %s in %s%s; %s)" % (x, a[i], "ignore " if i == 1 else "", q[i], x); return "L %s %s L _ %s V %s" % (x, a[0], q[0], x), f(1), f(2)   # there or not
+    f = lambda i: "(let %s = %s in %s(if %d < blen %s then %s else 0); %s)" % (x, a[i], "ignore " if i == 1 else "", j, x, q[i], x)
+    return "L %s %s L _ ? O < I %d PM strlen 1 V %s %s I 0 V %s" % (x, a[0], j, x, q[0], x), f(1), f(2)
+def string_(d, env):
+    q = random.random()
+    if d < 2 or q < .4: return text()
+    if q < .7: a, b = gen(d-1, "str", env), gen(d-1, "str", env); f = lambda i: "(cat (%s) (%s))" % (a[i], b[i]); return CAT % (a[0], b[0]), f(1), f(2)
+    if q < .85: return prim("same", "b2s", [gen(d-1, "by", env)])
+    # a string made of bytes that change afterwards
+    x, y = "s", "t"; a = gen(d-1, "by", env); j = random.randrange(5); w = change(d-2, x, j, [(y, "str"), (x, "by")] + env); f = lambda i: "(let s = %s in let t = b2s s in %s(if %d < blen s then %s else 0); t)" % (a[i], "ignore " if i == 1 else "", j, w[i])
+    return "L s %s L t PM same 1 V s L _ ? O < I %d PM strlen 1 V s %s I 0 V t" % (a[0], j, w[0]), f(1), f(2)
+def element(d, t, env):   # an element of type t of some array, which has perhaps been changed
+    u = ("arr", t); a = gen(d-1, u, env)
+    if random.random() < .5: return prim("arrget", "Array.get", [a, index(d-1, env)])
+    x = random.choice("st"); e2 = [(x, u)] + env; q = prim("arrset", "aset", [("V " + x, x, x), index(d-2, e2), gen(d-2, t, e2)]); b = gen(d-1, t, e2) if random.random() < .5 else prim("arrget", "Array.get", [("V " + x, x, x), index(d-2, e2)])
+    f = lambda i: "(let %s = %s in ignore %s; %s)" % (x, a[i], q[i], b[i]) if i == 1 else "(let %s = %s in %s; %s)" % (x, a[i], q[i], b[i]); return "L %s %s L _ %s %s" % (x, a[0], q[0], b[0]), f(1), f(2)
 def con(c, a):   # a: list of triples
     if c == "::": f = lambda i: "(%s :: %s)" % (a[0][i], a[1][i])
     elif not a: f = lambda i: c
     else: f = lambda i: "(%s (%s))" % (c, ", ".join(x[i] for x in a))
     return ("C %s %d %s" % (c, len(a), " ".join(x[0] for x in a)), f(1), f(2))
 def recd(l): f = lambda i: "{ " + "; ".join("%s = %s" % (x, y[i]) for x, y in l) + " }"; return " ".join("%s %s" % (x, y[0]) for x, y in l), f(1), f(2)
+# the predefined exceptions: name, number, argument
+EX = [("Not_found", 6, 0), ("End_of_file", 4, 0), ("Division_by_zero", 5, 0), ("Stack_overflow", 8, 0), ("Out_of_memory", 0, 0), ("Sys_blocked_io", 9, 0), ("Failure", 2, 1), ("Sys_error", 1, 1), ("Invalid_argument", 3, 1), ("Match_failure", 7, 1)]
+def exn():
+    c, k, a = random.choice(EX[:-1]); s = text(); f = lambda i: "(%s%s)" % (c, " " + s[i] if a else ""); return ("TU 2 X %d %s" % (k, s[0]) if a else "X %d" % k, f(1), f(2))
+def raising(d, env):
+    e = exn() if random.random() < .7 else data(d-1, "exn", env); return ("RA " + e[0], "(raise %s)" % e[1], "(raise %s)" % e[2])
+def trying(d, t, env):
+    a = gen(d-1, t, env); l = random.sample(EX, random.choice([0, 1, 1, 2, 3])); named = [e[1] in (1, 2, 3) and random.random() < .5 for e in l]; hs = [gen(d-2, t, [("s", "str")] + env if m else env) for m in named]; last = gen(d-2, t, env) if not l or random.random() < .5 else None
+    if not l: p = "TR _ %s %s" % (a[0], last[0])
+    else: p = "TR _exn %s %s %s" % (a[0], " ".join("? XI %d V _exn %s%s" % (e[1], "L s XA V _exn " if m else "", h[0]) for e, h, m in zip(l, hs, named)), last[0] if last else "RA V _exn")
+    # Match_failure's argument, a place in the source, is not looked at
+    f = lambda i: "(try %s with %s%s)" % (a[i], "Timeout -> raise Timeout | " if i == 1 else "", " | ".join([e[0] + (" s" if m else " _" if e[2] else "") + " -> " + h[i] for e, h, m in zip(l, hs, named)] + (["_ -> " + last[i]] if last else [])))
+    return (p, f(1), f(2))
 def data(d, t, env):
     c = [x for x, u in visible(env) if u == t]; q = random.random()
     if c and (q < .35 or d <= 0): x = random.choice(c); return ("V " + x, x, x)
@@ -76,6 +127,17 @@ def data(d, t, env):
         if q < .42: return let(d, t, env)
         if q < .48: return ite(d, t, env)
         return matching(d, t, env)
+    if t == "exn": return exn()
+    if d > 1 and q > .85 and ("arr", t) in ARR: return element(d, t, env)
+    if t == "str": return string_(d, env)
+    if t == "by": return bytes_(d, env)
+    if isinstance(t, tuple) and t[0] == "arr":
+        if random.random() < .4:
+            k = random.choice([0, 1, 2, 3, 5, 5, 9]) if random.random() < .95 else -1
+            n = ("I %d" % k, "(%d)" % k, "(%d)" % k); return prim("make", "make", [n, gen(d-1, t[1], env)])
+        a = [gen(d-1, t[1], env) for _ in range(random.choice([0, 1, 2, 3, 3, 4]))]; f = lambda i: "[| " + "; ".join(x[i] for x in a) + "|]"; return "AL %d %s" % (len(a), " ".join(x[0] for x in a)), f(1), f(2)
+    if d > 1 and q > .97: return raising(d, env)
+    if d > 1 and q > .93: return trying(d, t, env)
     if t in CT:
         cs = CT[t] if d > 0 else [x for x in CT[t] if not any(isdata(y) for y in x[1])]; c, a = random.choice(cs)
         if c == "Some" and d <= 0: c, a = "None", ()
@@ -92,6 +154,7 @@ def pat(d, t, names):   # (prefix, text), and what it binds, in names
     if q < .22 or (d <= 0 and q < .4): return "_", "_"
     if q < .45 or d <= 0 or isinstance(t, tuple) and t[0] == "fn":
         x = random.choice("xyzpwabcst") + (str(len(names)) if random.random() < .5 or len(names) else ""); names.append((x, t)); return "PV " + x, x
+    if t in ("exn", "str", "by") or t[0] == "arr": return "_", "_"
     if t == "int": k = random.choice([0, 1, 2, 3, 4, 5]); return "PI %d" % k, str(k)
     if t == "bool": return random.choice([("PB 1", "true"), ("PB 0", "false")])
     if t in CT: return cpat(d, random.choice(CT[t]), names)
@@ -120,6 +183,19 @@ def gen(d, t, env):   # (prefix, OCaml, REPL)
     if d > 1:
         q = random.random()
         if q < .14: return matching(d, t, env)
+        if q > .97: return raising(d, env)
+        if q > .89: return trying(d, t, env)
+        if q > .8 and not isfn(t):
+            if q > .85 or t not in ("int", "bool"): return element(d, t, env) if ("arr", t) in ARR else let(d, t, env)
+            if t == "bool": return prim("streq", "seq", [gen(d-1, "str", env), gen(d-1, "str", env)])
+            if q < .82: return prim("strlen", "String.length", [gen(d-1, "str", env)])
+            if q < .827: return prim("strlen", "blen", [gen(d-1, "by", env)])
+            if q < .834:
+                if random.random() < .4: return prim("bget", "bget", [gen(d-1, "by", env), index(d-1, env)])
+                a = gen(d-1, "by", env); j = random.randrange(5); f = lambda i: "(let s = %s in if %d < blen s then bget s %d else 0)" % (a[i], j, j)
+                return "L s %s ? O < I %d PM strlen 1 V s PM bget 2 V s I %d I 0" % (a[0], j, j), f(1), f(2)
+            if q < .84: return prim("strget", "sget", [gen(d-1, "str", env), index(d-1, env)])
+            return prim("arrlen", "Array.length", [gen(d-1, random.choice(ARR), env)])
         if q < .2:     # a field
             f, r = random.choice([(f, r) for r in RT for f, u in RT[r] if u == t] or [(None, None)])
             if f: a = gen(d-1, r, env); return ("G %s %s" % (f, a[0]), "(%s).%s" % (a[1], f), "(%s).%s" % (a[2], f))
@@ -195,7 +271,9 @@ TYPES = """type t = A | B of int | C of int * bool | D | E of t * int * int list
 type s = { mutable u : int; mutable w : bool }
 type r = { mutable f0 : int; mutable f1 : bool; mutable f2 : int list; mutable f3 : int; mutable f4 : s; mutable f5 : int }
 type v = V0 of int | V1 of bool | V2 of int * int list | V3 of t | V4 of int * int * bool * int * int | V5 of (int * bool) | V6 of s option"""
-P, M, R = [], [], ["", *TYPES.split("\n"), "let k0 = 5", "let q0 = true", "let ra = ref 3", "let rb = ref 0"]
+P, M, R = [], [], ["", "external raise : exn -> 'a = \"%raise\"", 'external sget : string -> int -> char = "%string_safe_get"', 'external seq : string -> string -> bool = "caml_string_equal"', "external aset : 'a array -> int -> 'a -> unit = \"%array_safe_set\"", "external make : int -> 'a -> 'a array = \"caml_make_vect\"", 'external coi : char -> int = "%identity"', 'external cb : int -> bytes = "caml_create_bytes"', 'external blen : bytes -> int = "%string_length"', 'external bget : bytes -> int -> int = "%bytes_unsafe_get"',
+    'external bset : bytes -> int -> int -> unit = "%bytes_unsafe_set"', 'external b2s : bytes -> string = "%bytes_to_string"',
+    "let cat a b = let n = String.length a in let m = String.length b in let r = cb (n + m) in for i = 0 to n - 1 do bset r i (coi (sget a i)) done; for i = 0 to m - 1 do bset r (n + i) (coi (sget b i)) done; b2s r", *TYPES.split("\n"), "let k0 = 5", "let q0 = true", "let ra = ref 3", "let rb = ref 0"]
 for i in range(n):
     t = random.choice(["int", "int", "bool"]); e = gen(random.randrange(1, 9), t, [("k0", "int"), ("q0", "bool")])
     while len(e[2]) > 900 or len(e[1]) > 6000: e = gen(3, t, [("k0", "int"), ("q0", "bool")])
@@ -206,8 +284,14 @@ let w x = ((x + 0x40000000) land 0x7FFFFFFF) - 0x40000000   (* 31 bits *)
 let ( + ) a b = w (a + b) let ( - ) a b = w (a - b) let ( * ) a b = w (a * b) let ( / ) a b = w (a / b)
 let ( lsl ) a b = w (a lsl b) let ( lsr ) a b = w ((a land 0x7FFFFFFF) lsr b)
 exception Timeout
+let sget s i = Char.code (String.get s i) let seq = String.equal let aset a i v = Array.set a i v; 0
+let make n v = if n < 0 || n > 65535 then raise (Invalid_argument "index out of bounds") else Array.make n v    (* OCaml's message is "Array.make" *)
+let cb n = if n < 0 || n > 262139 then raise (Invalid_argument "index out of bounds") else Bytes.make n '\\000'     (* OCaml leaves the contents open *)
+let blen = Bytes.length let bget b i = Char.code (Bytes.get b i) let bset b i c = Bytes.set b i (Char.unsafe_chr c); 0 let b2s = Bytes.unsafe_to_string
+let cat (a : string) b = a ^ b
 let k0 = 5 let q0 = true let ra = ref 3 let rb = ref (-4) let ticks = ref 0
 let tick () = ticks := Stdlib.( + ) !ticks 1; if !ticks > 100000 then raise Timeout
 let run f = ra := 3; rb := -4; ticks := 0;
-  print_endline (try let s = f () in Printf.sprintf "%s %d %d" s !ra !rb with Division_by_zero -> "Division_by_zero" | Match_failure _ -> "Match_failure" | Timeout -> "timeout")
+  print_endline (try let s = f () in Printf.sprintf "%s %d %d" s !ra !rb with Timeout -> "timeout" | e ->
+    Printf.sprintf "exception %d %d %d" (match e with Out_of_memory -> 0 | Sys_error _ -> 1 | Failure _ -> 2 | Invalid_argument _ -> 3 | End_of_file -> 4 | Division_by_zero -> 5 | Not_found -> 6 | Match_failure _ -> 7 | Stack_overflow -> 8 | _ -> 9) !ra !rb)
 """ + "\n".join(M) + "\n")

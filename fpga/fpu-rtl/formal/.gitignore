@@ -1,0 +1,4 @@
+# the repository ignores *.py
+!*.py
+build/
+__pycache__/

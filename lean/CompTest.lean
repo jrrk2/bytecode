@@ -7,6 +7,12 @@ def opNames : List (String × Op2) :=
    ("lor", .arith .or), ("lxor", .arith .xor), ("lsl", .arith .lsl), ("lsr", .arith .lsr), ("=", .cmp .eq), ("<>", .cmp .neq),
    ("<", .cmp .lt), ("<=", .cmp .le), (">", .cmp .gt), (">=", .cmp .ge)]
 
+def primNames : List (String × Prim) := [("strlen", .strlen), ("strget", .strget), ("streq", .streq), ("arrlen", .arrlen), ("arrget", .arrget), ("arrset", .arrset), ("make", .make), ("create", .create), ("bget", .bget), ("bset", .bset), ("same", .same)]
+def bytes (n : Nat) (r : List String) : List (BitVec 8) × List String := ((r.take n).map fun b => BitVec.ofNat 8 b.toNat!, r.drop n)
+partial def parseLits : Nat → List String → List (List (BitVec 8) × Nat) × List String
+  | n + 1, k :: l :: r => let (s, r) := bytes l.toNat! r; let (t, r) := parseLits n r; ((s, k.toNat!) :: t, r)
+  | _, r => ([], r)
+
 mutual
 partial def parse : List String → Option (Expr × List String)
   | "I" :: n :: r => some (.int (BitVec.ofInt 31 n.toInt!), r)
@@ -33,6 +39,14 @@ partial def parse : List String → Option (Expr × List String)
   | "M" :: r => do
     let (a, r) ← parse r
     match r with | n :: r => do let (l, r) ← parseArms n.toNat! r; some (.match a l, r) | [] => none
+  | "ST" :: n :: r => some (.str (bytes n.toNat! r).1, (bytes n.toNat! r).2)
+  | "AL" :: n :: r => do let (l, r) ← parseL n.toNat! r; some (.arr l, r)
+  | "PM" :: p :: n :: r => do let (l, r) ← parseL n.toNat! r; some (.prim (← primNames.lookup p) l, r)
+  | "X" :: k :: r => some (.exn k.toNat!, r)
+  | "RA" :: r => do let (a, r) ← parse r; some (.raise a, r)
+  | "TR" :: x :: r => do let (a, r) ← parse r; let (h, r) ← parse r; some (.tryw a x h, r)
+  | "XI" :: k :: r => do let (a, r) ← parse r; some (.exnIs k.toNat! a, r)
+  | "XA" :: r => do let (a, r) ← parse r; some (.exnArg a, r)
   | "R" :: n :: r => do let (l, r) ← parseD n.toNat! r; let (b, r) ← parse r; some (.letrec l b, r)
   | _ => none
 partial def parseL : Nat → List String → Option (List Expr × List String)
@@ -88,10 +102,13 @@ def recs (f : String) : List String :=
 theorem recs_small (f : String) : (recs f).length < 65536 := by unfold recs; repeat' split
                                                                 all_goals decide
 
-def ctx : Ctx := { globals := [("g1", 2049), ("a", 7), ("g0", 2048)], recs, small := recs_small, ctors := layout types }
+def ctx : Ctx := { globals := [("g1", 2049), ("a", 7), ("g0", 2048)], recs, small := recs_small, ctors := layout types, lits := [] }
 
 def tryLine (l : String) : Option (Bool × Nat × Bool) := do
-  let toks := l.splitOn " "
+  let (lits, toks) ← match l.splitOn " " with
+    | "LT" :: n :: r => some (parseLits n.toNat! r)
+    | _ => none
+  let ctx := { ctx with lits }
   let isRec := toks.head? = some "Q"
   let (es, r) ← if isRec then parseL 2 (toks.drop 1) else do let (e, r) ← parse toks; some ([e], r)
   match r with
@@ -109,21 +126,29 @@ def tryLine (l : String) : Option (Bool × Nat × Bool) := do
     some (mine = words, words.length, mine ≠ ["none"])
   | _ => none
 
-/-- `eval` mode, for semtest.py: the globals k0 = 5, q0 = true and the references ra = 3, rb = -4. -/
+/-- The string literals among the tokens. -/
+partial def literals : List String → List (List (BitVec 8))
+  | "ST" :: n :: r => let (s, r) := bytes n.toNat! r; s :: literals r
+  | _ :: r => literals r
+  | [] => []
+
+/-- `eval` mode, for semtest.py: the literals are in the globals from 100 up, and there are the globals k0 = 5, q0 = true and the references ra = 3, rb = -4. -/
 def evalTypes : List (List (String × Nat)) :=
   [[("A", 0), ("B", 1), ("C", 2), ("D", 0), ("E", 3)], [("[]", 0), ("::", 2)], [("None", 0), ("Some", 1)],
    [("V0", 1), ("V1", 1), ("V2", 2), ("V3", 1), ("V4", 5), ("V5", 1), ("V6", 1)]]
 def evalLine (l : String) : String := Id.run do
-  let Γ : Ctx := { globals := [("k0", 0), ("q0", 1), ("ra", 2), ("rb", 3)], recs, small := recs_small, ctors := layout evalTypes }
-  let γ : Nat → Option Val := fun k => match k with | 0 => some (.int 5) | 1 => some (.bool true) | 2 => some (.ref 0) | _ => some (.ref 1)
+  let texts := (literals (l.splitOn " ")).toArray
+  let Γ : Ctx := { globals := [("k0", 0), ("q0", 1), ("ra", 2), ("rb", 3)], recs, small := recs_small, ctors := layout evalTypes, lits := texts.toList.zipIdx 100 }
+  let γ : Nat → Option Val := fun k => match k with | 0 => some (.int 5) | 1 => some (.bool true) | 2 => some (.ref 0) | 3 => some (.ref 1) | k => (texts[k - 100]?).map .str
   let μ : Store := { globs := γ, cells := fun l i => if i = 0 ∧ l < 2 then some (.int (if l = 0 then 3 else -4)) else none, next := 2 }
   let sh : Val → String := fun v => match v with | .int n => toString n.toInt | .bool b => toString b | _ => "other"
   match parse (l.splitOn " ") with
   | none => "cannot read"
   | some (e, _) => match eval Γ 300 e [] μ with
     | .val v μ => s!"{sh v} {((μ.cells 0 0).map sh).getD "?"} {((μ.cells 1 0).map sh).getD "?"}"
-    | .divZero => "Division_by_zero"
-    | .noMatch => "Match_failure"
+    | .raised (.exn k) μ | .raised (.block 0 (.exn k :: _)) μ =>
+      s!"exception {k} {((μ.cells 0 0).map sh).getD "?"} {((μ.cells 1 0).map sh).getD "?"}"
+    | .raised _ _ => "exception ?"
     | .timeout => "timeout"
     | .wrong => "wrong"
 

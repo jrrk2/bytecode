@@ -94,7 +94,7 @@ theorem Must.collect (O : Ok F W μ σ) (full : Step F σ .heapFull)
     (g : ∀ W' σ', Ok F W' μ σ' → Kept 0 W σ W' σ' → Carry W σ.accu W' σ'.accu → σ'.pc = σ.pc → σ'.step F.code ≠ .heapFull → ∃ u, Step F σ' (.next u) ∧ Must F P (k + 1) u) : Must F P k σ := by
   have key : ∀ s' L, Moved σ s' (F.half σ) (F.to σ) L → s'.step F.code ≠ .heapFull → ∃ u, Step F s' (.next u) ∧ Must F P (k + 1) u := fun s' L M h => by
     obtain ⟨W', O', c1, c2, c3⟩ := moved_ok O M
-    exact g W' s' O' ⟨by rw [M.sp]; rfl, M.extra, c2, c3⟩ c1 M.pc h
+    exact g W' s' O' ⟨by rw [M.sp]; rfl, M.extra, c2, c3, M.trap⟩ c1 M.pc h
   refine .gc full O.fit ⟨_, O.snd⟩ (fun s' L M h => (key s' L M h).imp fun _ h => h.1) fun s' L u M h st => ?_
   obtain ⟨u', st', m⟩ := key s' L M h
   have := st.2.symm.trans st'.2; cases this; exact m
@@ -130,7 +130,7 @@ theorem enter_ok (O : Ok F W μ σ) {v : Val} (r : VR W v σ.accu) {args : List 
 
 /-- With the result in the accumulator and the function's own locals gone: to the return frame; or on, with the arguments left over. -/
 theorem back_ok {bs : List Val} {v : Val} (O : Ok F W μ σ) (T : Tail W0 σ0 q bs [] W σ) (r : VR W v σ.accu) :
-    (bs ≠ [] ∧ NotFn v) ∨ ∃ y, Spec.back σ = .next y ∧ Post F W0 σ0 q bs v μ y := by
+    (bs ≠ [] ∧ NotFn v) ∨ ∃ y, Spec.back σ = .next y ∧ Post F W0 σ0 q bs (.ret v) μ y := by
   obtain ⟨p, en, x, fr⟩ := T.frame
   have hs : σ.sp.toNat = q := T.sp
   have hr := fr.room
@@ -151,9 +151,9 @@ theorem back_ok {bs : List Val} {v : Val} (O : Ok F W μ σ) (T : Tail W0 σ0 q 
     refine ⟨{ σ with pc := p, env := σ.stack (σ.sp + 1), extra := x.setWidth 8, sp := σ.sp + 3 }, ?_, ?_⟩
     · have e3' : σ.stack (σ.sp + 2) = .int x := by rw [e3]; exact g3
       simp only [Spec.back, if_pos hx, Spec.ret, e1, e3', if_pos fr.extra.2]
-    · unfold Post; rw [if_pos rfl]
+    · rw [Post.ret]; rw [if_pos rfl]
       refine ⟨W, p, en, x, O.regs rfl rfl rfl rfl O.accu ?_ (fun i h h' => O.stk (by rw [show ({ σ with pc := p, env := σ.stack (σ.sp + 1), extra := x.setWidth 8, sp := σ.sp + 3 } : Spec).sp.toNat = q + 3 from e4] at h; omega) h'),
-        r, fr, rfl, ?_, rfl, e4, fun i h1 h2 => b i (by omega) h2⟩
+        r, fr, rfl, ?_, rfl, e4, fun i h1 h2 => b i (by omega) h2, T.trap⟩
       · show G F W σ (σ.stack (σ.sp + 1)); rw [e2]; exact O.stk (by omega) (by omega)
       · show Carry W0 en W (σ.stack (σ.sp + 1)); rw [e2]; exact g2
   | cons b0 br =>
@@ -165,25 +165,25 @@ theorem back_ok {bs : List Val} {v : Val} (O : Ok F W μ σ) (T : Tail W0 σ0 q 
     · exact .inl ⟨by simp, h⟩
     · right
       refine ⟨_, by simp only [Spec.back, if_neg hx']; exact e, ?_⟩
-      unfold Post; rw [if_neg (by simp)]
-      refine .inr ⟨W, o, ?_, T.below⟩
+      rw [Post.ret]; rw [if_neg (by simp)]
+      refine .inr ⟨W, o, ?_, T.below, T.trap⟩
       rw [show ({ σ with extra := σ.extra - 1 } : Spec).sp.toNat = q from hs] at en; exact en
 
 /-- RETURN at the end of a function's body. -/
 theorem Must.return {t : St} (w : WF t) {n : Nat} {env : List String} (hn : env.length = n) {bs : List Val} {v : Val} {x : Spec} (h : At t x σ) (O : Ok F W μ σ)
     (T : Tail W0 σ0 q bs env W σ) (r : VR W v σ.accu) (ag : AgreeH F ((t.emit 40).emit n) t.fz ((t.emit 40).emit n).cp)
-    (g : ∀ j y, k ≤ j → Post F W0 σ0 q bs v μ y → Must F P j y) : Must F P k x := by
+    (g : ∀ j y, k ≤ j → Post F W0 σ0 q bs (.ret v) μ y → Must F P j y) : Must F P k x := by
   have ag' := ag.words fun it hi => w.holes it (by simpa using hi)
   obtain ⟨p, en, x', fr⟩ := T.frame
   have hr := fr.room; have hs := T.sp
   have en : (σ.sp + BitVec.ofNat 15 n).toNat = q := by rw [add_nat (by omega)]; omega
   have O' : Ok F W μ { σ with sp := σ.sp + BitVec.ofNat 15 n } := O.up O.accu (by omega)
-  have T' : Tail W0 σ0 q bs [] W { σ with sp := σ.sp + BitVec.ofNat 15 n } := ⟨en, T.extra, T.args, T.below, T.frame⟩
+  have T' : Tail W0 σ0 q bs [] W { σ with sp := σ.sp + BitVec.ofNat 15 n } := ⟨en, T.extra, T.args, T.below, T.frame, T.trap⟩
   rcases return_ok w n n rfl h ag' with ⟨j, y, g1, f⟩ | ⟨j, y, g1, st⟩
   · exact g1.must (.full f)
   · refine g1.must ?_
     rcases back_ok O' T' r with h | ⟨z, e, h⟩
-    · exact g _ y (by omega) (by unfold Post; rw [if_neg h.1]; exact .inl h.2)
+    · exact g _ y (by omega) (by rw [Post.ret]; rw [if_neg h.1]; exact .inl h.2)
     · exact .step (st.eq e) (g _ _ (by omega) h)
 
 end Ml

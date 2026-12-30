@@ -1,14 +1,14 @@
-import VmProof.Closures
+import VmProof.Bytes
 /-
 The theorems: whatever the specification says the next instruction does, the hardware does.
 -/
 namespace Vm
 variable {code : Code} {size : Nat}
 
-/-- The instructions that take a fixed number of cycles: all but APPTERM, RESTART and those that may allocate. -/
+/-- The instructions that take a fixed number of cycles: all but APPTERM, RESTART, C_CALL1 (new strings), C_CALL2 (new arrays, equality of strings) and those that may allocate. -/
 def Op.fixed : Op → Bool
   | .appterm | .restart | .grab | .closure | .closurerec | .makeblock | .makeblock1 | .makeblock2 | .makeblock3
-  | .atom0 | .atom | .pushatom0 | .pushatom => false
+  | .atom0 | .atom | .pushatom0 | .pushatom | .ccall1 | .ccall2 => false
   | _ => true
 
 /-- Every instruction, from S_EXEC. -/
@@ -69,6 +69,17 @@ theorem exec_ok (s : Spec) (op : Op) (j : Rtl) :
   | pushatom => exact pushatom_ok s j
   | switch => exact switch_ok s j
   | check_signals => exact check_signals_ok s j
+  | pushtrap => exact pushtrap_ok s j
+  | poptrap => exact poptrap_ok s j
+  | raise => exact raise_ok s j
+  | getvect => exact getvect_ok s j
+  | setvect => exact setvect_ok s j
+  | getbyte => exact getbyte_ok s j
+  | setbyte => exact setbyte_ok s j
+  | vectlength => exact vectlength_ok s j
+  | ccall1 => exact ccall1_ok s j
+  | ccall2 => exact ccall2_ok s j
+  | ccall3 => exact ccall3_ok s j
 
 /-- One instruction.  If the specification takes `s` to `s'`, the hardware goes from any representation of `s` to one
 of `s'`: every register and every word of the stack, the globals and the heap.  Instructions of fixed length take at
@@ -95,10 +106,10 @@ theorem instruction_correct {s s' : Spec} {y : Sys} (h : Ref code s y)
       exact k2.trans k1
   · cases hs
 
-/-- Division by zero: the hardware reaches S_ZERO_DIVIDE, which raises the exception, in the specified state. -/
-theorem zero_divide_correct {s s' : Spec} {y : Sys} (h : Ref code s y)
-    (hpc : s.pc.toNat < size) (hsp : 256 ≤ s.sp.toNat) (hs : Spec.step code s = .zeroDivide s') :
-    ∃ n, At .ZERO_DIVIDE s' (cycles code size n y).vm := by
+/-- An exception that no handler is there for: the hardware reaches the halt, with the exception in accu. -/
+theorem uncaught_correct {s s' : Spec} {y : Sys} (h : Ref code s y)
+    (hpc : s.pc.toNat < size) (hsp : 256 ≤ s.sp.toNat) (hs : Spec.step code s = .uncaught s') :
+    ∃ n, At .UNCAUGHT s' (cycles code size n y).vm := by
   simp only [Spec.step] at hs
   split at hs
   · rename_i op hop

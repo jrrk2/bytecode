@@ -27,8 +27,12 @@ static std::vector<unsigned> words(std::string p) {
   while (fscanf(f, "%x", &x) == 1) v.push_back(x);
   fclose(f); return v;
 }
-static bool modelled(unsigned op) {
-  return op <= 65 || (op >= 67 && op <= 71) || (op >= 73 && op <= 77) || (op >= 84 && op <= 88) || op == 92
+// arg: the word after the opcode, which for a C call is the primitive's number
+static bool modelled(unsigned op, unsigned arg) {
+  if (op == 93) return arg == 278 || arg == 247 || arg == 82 || arg == 356;
+  if (op == 94) return arg == 12 || arg == 13 || arg == 241 || arg == 347 || arg == 58 || arg == 346 || arg == 355;
+  if (op == 95) return arg == 14 || arg == 15 || arg == 68;
+  return op == 79 || op == 80 || op == 81 || op == 82 || op == 83 || op == 148 || op <= 65 || (op >= 67 && op <= 71) || (op >= 73 && op <= 77) || (op >= 84 && op <= 88) || (op >= 89 && op <= 92) || op == 146 || op == 147
     || (op >= 99 && op <= 127) || op == 129 || (op >= 131 && op <= 136) || op == 139 || op == 140;
 }
 int main(int argc, char **argv) {
@@ -41,8 +45,10 @@ int main(int argc, char **argv) {
     {S_APPTERM3_READ_ARGS,"APPTERM3_READ_ARGS"}, {S_APPTERM3_WRITE_ARGS,"APPTERM3_WRITE_ARGS"}, {S_APPTERM_COPY,"APPTERM_COPY"}, {S_APPTERM1_SETPC,"APPTERM1_SETPC"}, {S_APPTERM2_SETPC,"APPTERM2_SETPC"},
     {S_APPTERM3_SETPC,"APPTERM3_SETPC"}, {S_RETURN_READ_FRAME,"RETURN_READ_FRAME"}, {S_RETURN_RESTORE,"RETURN_RESTORE"}, {S_RESTART_HDR,"RESTART_HDR"}, {S_RESTART_ARG,"RESTART_ARG"},
     {S_RESTART_ENV,"RESTART_ENV"}, {S_ALLOC_HDR,"ALLOC_HDR"}, {S_ALLOC_FIELD,"ALLOC_FIELD"}, {S_ALLOC_DONE,"ALLOC_DONE"}, {S_ALLOC_PUSH,"ALLOC_PUSH"},
-    {S_SWITCH_TAG,"SWITCH_TAG"}, {S_SWITCH_JUMP,"SWITCH_JUMP"}, {S_GC_START,"GC_START"}, {S_GC_ROOT,"GC_ROOT"}, {S_GC_ROOT_WB,"GC_ROOT_WB"},
+    {S_CMP_TAG,"CMP_TAG"}, {S_SWITCH_TAG,"SWITCH_TAG"}, {S_SWITCH_JUMP,"SWITCH_JUMP"}, {S_GC_START,"GC_START"}, {S_GC_ROOT,"GC_ROOT"}, {S_GC_ROOT_WB,"GC_ROOT_WB"},
     {S_GC_FWD,"GC_FWD"}, {S_GC_COPY,"GC_COPY"}, {S_GC_MARK,"GC_MARK"}, {S_GC_SCAN,"GC_SCAN"}, {S_GC_SCAN_FIELD,"GC_SCAN_FIELD"},
+    {S_PUSHTRAP_WRITE_FRAME,"PUSHTRAP_WRITE_FRAME"}, {S_POPTRAP,"POPTRAP"}, {S_RAISE_ENTER,"RAISE_ENTER"}, {S_RAISE_READ,"RAISE_READ"}, {S_RAISE_FRAME,"RAISE_FRAME"}, {S_ZERO_DIVIDE,"ZERO_DIVIDE"}, {S_BOUND_ERROR,"BOUND_ERROR"},
+    {S_VECTLENGTH_CALC,"VECTLENGTH_CALC"}, {S_ARRBOUND_GET,"ARRBOUND_GET"}, {S_ARRBOUND_SET,"ARRBOUND_SET"}, {S_SETVECTITEM_WRITE,"SETVECTITEM_WRITE"}, {S_MAKEVECT,"MAKEVECT"}, {S_STRLEN_HDR,"STRLEN_HDR"}, {S_STRLEN_LAST,"STRLEN_LAST"}, {S_STRBOUND_HDR,"STRBOUND_HDR"}, {S_STRBOUND_LAST,"STRBOUND_LAST"}, {S_STRGET_READ,"STRGET_READ"}, {S_STREQ_HDR,"STREQ_HDR"}, {S_STREQ_WORD,"STREQ_WORD"}, {S_BYTESET_RMW,"BYTESET_RMW"}, {S_CREATE_BYTES,"CREATE_BYTES"},
     {S_GC_SCAN_WB,"GC_SCAN_WB"}, {S_GC_DONE,"GC_DONE"}, {S_GC_VERIFY,"GC_VERIFY"}, {S_GC_CHECK,"GC_CHECK"},
   };
   std::string dir = argv[1];
@@ -67,15 +73,15 @@ int main(int argc, char **argv) {
       if (FILE *g = fopen((dir + "/room.txt").c_str(), "r")) { unsigned n; if (fscanf(g, "%u", &n) == 1) { SET(hp_limit, R(hp) + n); SET(gc_semi, R(hp) + n - R(from_lo)); } fclose(g); }
       started = true; fprintf(stderr, "%d", q_pc == t->pc ? 0 : 1);
       FILE *f = fopen((dir + "/start.txt").c_str(), "w");
-      fprintf(f, "%u %u %u %zu %u %u %u\n", t->sp, t->dbg_hp, (unsigned)R(hp_limit), heap.size(), (unsigned)R(heap_lo), (unsigned)R(gc_semi), (unsigned)R(from_lo)); dump(f); fclose(f);
+      fprintf(f, "%u %u %u %zu %u %u %u %u\n", t->sp, t->dbg_hp, (unsigned)R(hp_limit), heap.size(), (unsigned)R(heap_lo), (unsigned)R(gc_semi), (unsigned)R(from_lo), (unsigned)R(trapsp)); dump(f); fclose(f);
     }
     if (started) {
       auto n = name.find(t->state_out);
-      if (n == name.end() || t->halted || (t->state_out == S_DECIDE_IMM && !modelled(t->opcode_out))) { dump(stdout); if (upsets) fprintf(stderr, " %ld", upsets); return 0; }
-      printf("%s %u %llu %llu %u %u %u %u %u %u %u %u %u %u %u %llu %llu %u %u %u\n", n->second.c_str(), t->pc, (unsigned long long)R(accu),
+      if (n == name.end() || t->halted || R(uncaught_exn) || (t->state_out == S_DECIDE_IMM && !modelled(t->opcode_out, t->pc < code.size() ? code[t->pc] : 0))) { dump(stdout); if (upsets) fprintf(stderr, " %ld", upsets); return 0; }
+      printf("%s %u %llu %llu %u %u %u %u %u %u %u %u %u %u %u %llu %llu %u %u %u %u\n", n->second.c_str(), t->pc, (unsigned long long)R(accu),
              (unsigned long long)R(env), t->sp, (unsigned)R(hp), R(extra_args), t->imm, t->nvars, t->offset, t->alloc_wosize,
              t->alloc_tag, R(rd_phase), (unsigned)R(gc_free), (unsigned)R(gc_scan), (unsigned long long)R(gc_val), (unsigned long long)R(gc_new),
-             R(gc_infix_off), R(gc_i), R(gc_j));
+             R(gc_infix_off), R(gc_i), R(gc_j), (unsigned)R(trapsp));
     }
     bool valid = q_pc == t->pc; unsigned next = valid ? t->pc + 1 : t->pc;
 #ifdef VM_UPSET

@@ -1,8 +1,8 @@
 import VmProof.Spec
 /-
-The language of io/comp.ml, steps 1 to 3: integers, booleans, variables, `let`, `if` (and so && and ||), `;`,
+The language of io/comp.ml, steps 1 to 5: integers, booleans, variables, `let`, `if` (and so && and ||), `;`,
 `while`, `for`, functions, calls with any number of arguments, `let rec ... and ...`, tuples, constructors, records,
-references, and `match`.  What programs MEAN: read this file, the theorems are only as good as it is.
+references, `match`, `try`, handlers and `raise`, for OCaml's predefined exceptions (the only ones in comp.ml), arrays and strings.  What programs MEAN: read this file, the theorems are only as good as it is.
 
 As in comp.ml, there is no unit value: () is the integer 0, and that is what a loop and an assignment return.
 Ints have 31 bits.  Names are resolved as comp.ml resolves them: the innermost local, then the latest global.
@@ -15,6 +15,17 @@ inductive Op2
   | arith (b : Bin)
   | cmp (c : Cmp)
   deriving DecidableEq, Repr
+
+/-- The C primitives for strings and arrays that comp.ml's `external` knows (prim_table), String.length, s.[i],
+string_equal, Array.length, Array.get, Array.set and Array.make; create_bytes, and bytes_get and bytes_set (%bytes_unsafe_get, %bytes_unsafe_set: the machine checks the index of these too);
+and `same`, which is bytes_to_string and every other name for %bytes_to_string and %identity, such as char_of_int.  comp.ml's `Prim`; a primitive used as a value is `fn ps (prim p ps)`. -/
+inductive Prim
+  | strlen | strget | streq | arrlen | arrget | arrset | make | create | bget | bset | same
+  deriving DecidableEq, Repr
+def Prim.arity : Prim → Nat
+  | .strlen | .arrlen | .create | .same => 1
+  | .strget | .streq | .arrget | .make | .bget => 2
+  | .arrset | .bset => 3
 
 /-- Patterns.  `x :: r` is the constructor `::`, and `[]` is one too. -/
 inductive Pat
@@ -45,6 +56,20 @@ inductive Expr
   | record (fs : List (String × Expr))       -- { f = e; ... }, and ref e is { contents = e }
   | update (a : Expr) (fs : List (String × Expr))   -- { a with f = e; ... }
   | «match» (a : Expr) (arms : List (Pat × Option Expr × Expr))   -- match a with p when g -> b | ...
+  | exn (k : Nat)                            -- a predefined exception, by its number.  Not_found is `exn 6`; Failure s is `tuple [exn 2, s]`: a block of the two
+  | raise (a : Expr)
+  | tryw (a : Expr) (x : String) (h : Expr)  -- try a with x -> h; the parser makes x "_exn", and of a list of handlers h, with `ite`, `exnIs`, `exnArg`,
+                                             -- and at the end `raise _exn`
+  | exnIs (k : Nat) (a : Expr)               -- whether `a` is exception `k`, with its argument if it has one
+  | exnArg (a : Expr)                        -- its argument
+  | str (s : List (BitVec 8))                -- a string literal
+  | arr (es : List Expr)                     -- [| a; b; ... |]
+  | prim (p : Prim) (es : List Expr)         -- a primitive with all its arguments
+
+/-- The predefined exceptions, numbered as OCaml's runtime does (exn_slot): 0 Out_of_memory, 1 Sys_error, 2 Failure, 3 Invalid_argument, 4 End_of_file,
+5 Division_by_zero, 6 Not_found, 7 Match_failure, 8 Stack_overflow, 9 Sys_blocked_io, 10 Assert_failure, 11 Undefined_recursive_module.
+These have an argument (exn_has_arg): -/
+def exnHasArg (k : Nat) : Bool := k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 7 ∨ k = 10
 
 /-- What there is to know of a constructor `c`: how many constant constructors its type has, and how many with arguments; how many
 arguments `c` takes; and its number among those of its own kind.  The limits are the machine's (and OCaml's). -/
@@ -63,6 +88,7 @@ structure Ctx where
   recs : String → List String
   small : ∀ f, (recs f).length < 65536
   ctors : String → Option Ctor
+  lits : List (List (BitVec 8) × Nat)        -- the string literals of the session so far, each with the global that holds it
 
 /-- Where `x` is first in a list: stack_idx, field_index. -/
 def stackIdx : List String → String → Option Nat
@@ -82,25 +108,37 @@ inductive Val
   | clo (Γ : Ctx) (ps : List String) (b : Expr) (ρ : List (String × Val)) (grp : List (String × List String × Expr))
   | pap (Γ : Ctx) (ps : List String) (b : Expr) (ρ : List (String × Val)) (grp : List (String × List String × Expr)) (args : List Val)
   | block (t : Nat) (vs : List Val)
+  | str (s : List (BitVec 8))                -- a string that nothing can change: a literal, or the machine's own
+  | arr (l n : Nat)                          -- an array, by its name in the store, and its length
+  | bytes (l n : Nat)                        -- `bytes`, by its name in the store, and its length: element i is character i, an int from 0 to 255.  What bytes_to_string
+                                             -- makes of it is the same thing: if the bytes change later, so does the string (in OCaml's Bytes.unsafe_to_string too)
+  | exn (k : Nat)                            -- a predefined exception; one with an argument is block 0 [exn k, argument]
 
 abbrev Locals := List (String × Val)
 
-/-- What can change: record `l`, field number `i`; and the slots of the globals.  Records are made with the names 0, 1, 2, ... -/
+/-- What can change: field number `i` of record `l`, or element `i` of array `l`, or character `i` of the bytes `l`; and the slots of the globals.  They are made with the names 0, 1, 2, ... -/
 structure Store where
   cells : Nat → Nat → Option Val
   globs : Nat → Option Val
   next : Nat
 def Store.set (μ : Store) (l i : Nat) (v : Val) : Store := { μ with cells := fun l' i' => if l' = l ∧ i' = i then some v else μ.cells l' i' }
 
-/-- A new record. -/
+/-- A new record or array. -/
 def Store.new (μ : Store) (vs : List Val) : Store := { μ with cells := fun l i => if l = μ.next then vs[i]? else μ.cells l i, next := μ.next + 1 }
 
 inductive Res
   | val (v : Val) (μ : Store)
-  | divZero                                  -- Division_by_zero is raised
-  | noMatch                                  -- Match_failure is raised
+  | raised (v : Val) (μ : Store)             -- exception `v` is raised
   | timeout                                  -- it is still running after `n` turns of a loop, or `n` calls deep
   | wrong                                    -- the type checker refuses it, or OCaml does not define it (1 lsl 40)
+
+/-- Division_by_zero, raised by the machine; and Match_failure, as comp.ml raises it: with 0, not the place in the source. -/
+def Val.divZero : Val := .exn 5
+def Val.noMatch : Val := .block 0 [.exn 7, .int 0]
+/-- Invalid_argument "index out of bounds", raised by the machine for an index outside an array or a string; and for a length that Array.make cannot do,
+where OCaml's message is "Array.make". -/
+def boundMsg : List (BitVec 8) := "index out of bounds".toList.map fun c => BitVec.ofNat 8 c.toNat
+def Val.badIndex : Val := .block 0 [.exn 3, .str boundMsg]
 
 def Res.bind (r : Res) (f : Val → Store → Res) : Res :=
   match r with
@@ -110,13 +148,13 @@ def Res.bind (r : Res) (f : Val → Store → Res) : Res :=
 def binop (o : Op2) (a b : Val) (μ : Store) : Res :=
   match o, a, b with
   | .arith o, .int x, .int y =>
-    if (o = .div ∨ o = .mod) ∧ y = 0 then .divZero
+    if (o = .div ∨ o = .mod) ∧ y = 0 then .raised .divZero μ
     else match o.eval x y with
       | some r => .val (.int r) μ
       | none => .wrong
   | .cmp c, .int x, .int y => .val (.bool (c.eval x y)) μ
   | .cmp c, .bool x, .bool y => .val (.bool (c.eval (if x then 1 else 0) (if y then 1 else 0))) μ
-  | _, _, _ => .wrong                        -- = on records compares addresses in comp.ml: not specified
+  | _, _, _ => .wrong                        -- = on records, arrays and strings compares addresses in comp.ml: not specified
 
 /-- `while c do b done`, at most `n` turns. -/
 def loop (c b : Store → Res) : Nat → Store → Res
@@ -220,10 +258,61 @@ def recNames {α : Type} (Γ : Ctx) : List (String × α) → List String
   | (f, _) :: _ => Γ.recs f
   | [] => []
 
+/-- `v` is an exception; is it exception `k`?  (`none`: it is none, and the type checker has seen to it.) -/
+def Val.isExn (k : Nat) : Val → Option Bool
+  | .exn j => some (!exnHasArg k && j = k)
+  | .block 0 (.exn j :: _ :: _) => some (exnHasArg k && j = k)
+  | _ => none
+
+/-- `try ... with x -> h`: what `h` sees. -/
+def Locals.caught (ρ : Locals) (x : String) (v : Val) : Locals := if x = "_" then ρ else (x, v) :: ρ
+
 def readField (l i : Nat) (μ : Store) : Res :=
   match μ.cells l i with
   | some v => .val v μ
   | none => .wrong
+
+/-- The characters of a string, or of bytes. -/
+def Val.text (μ : Store) : Val → Option (List (BitVec 8))
+  | .str s => some s
+  | .bytes l n => (List.range n).mapM fun i => match μ.cells l i with
+    | some (.int c) => some (c.setWidth 8)
+    | _ => none
+  | _ => none
+
+/-- What the primitives do.  The type checker sees to the arguments; an index or a length that is negative is, as an unsigned number, too big. -/
+def prim (p : Prim) (vs : List Val) (μ : Store) : Res :=
+  match p, vs with
+  | .strlen, [v] => match v.text μ with
+    | some s => .val (.int (BitVec.ofNat 31 s.length)) μ
+    | none => .wrong
+  | .strget, [v, .int i] => match v.text μ with
+    | some s => match s[i.toNat]? with
+      | some c => .val (.int (c.setWidth 31)) μ
+      | none => .raised .badIndex μ
+    | none => .wrong
+  | .streq, [v, w] => match v.text μ, w.text μ with
+    | some s, some t => .val (.bool (s = t)) μ
+    | _, _ => .wrong
+  | .arrlen, [.arr _ n] => .val (.int (BitVec.ofNat 31 n)) μ
+  | .arrget, [.arr l n, .int i] => if i.toNat < n then readField l i.toNat μ else .raised .badIndex μ
+  | .arrset, [.arr l n, .int i, v] =>
+    if i.toNat < n then if (μ.cells l i.toNat).isSome then .val (.int 0) (μ.set l i.toNat v) else .wrong
+    else .raised .badIndex μ
+  | .make, [.int n, v] =>
+    if n.toNat < 65536 then .val (.arr μ.next n.toNat) (μ.new (List.replicate n.toNat v)) else .raised .badIndex μ
+  -- all zero; OCaml leaves the contents open, and its message for a length that cannot be done is "Bytes.create"
+  | .create, [.int n] =>
+    if n.toNat < 262140 then .val (.bytes μ.next n.toNat) (μ.new (List.replicate n.toNat (.int 0))) else .raised .badIndex μ
+  -- OCaml leaves these undefined outside the string; this machine checks them like the rest
+  | .bget, [v, .int i] => match v.text μ with
+    | some s => match s[i.toNat]? with
+      | some c => .val (.int (c.setWidth 31)) μ
+      | none => .raised .badIndex μ
+    | none => .wrong
+  | .bset, [.bytes l n, .int i, .int c] => if i.toNat < n then .val (.int 0) (μ.set l i.toNat (.int ((c.setWidth 8).setWidth 31))) else .raised .badIndex μ
+  | .same, [v] => .val v μ
+  | _, _ => .wrong
 
 /-- A new record, given what computes each of its fields. -/
 def newRecord : Option (List (Store → Res)) → Store → Res
@@ -291,6 +380,23 @@ def evalE (ap : Val → List Val → Store → Res) (n : Nat) (Γ : Ctx) : Expr 
     | _ => .wrong
   | .match a arms, ρ, μ => (evalE ap n Γ a ρ μ).bind fun v μ =>
     if arms.all fun a => a.1.typed Γ v then evalArms ap n Γ arms v ρ μ else .wrong
+  | .exn k, _, μ => if k < 12 then .val (.exn k) μ else .wrong
+  | .raise a, ρ, μ => (evalE ap n Γ a ρ μ).bind fun v μ => if (v.isExn 0).isSome then .raised v μ else .wrong
+  | .tryw a x h, ρ, μ => match evalE ap n Γ a ρ μ with
+    | .raised v μ => evalE ap n Γ h (Locals.caught ρ x v) μ
+    | r => r
+  | .exnIs k a, ρ, μ => (evalE ap n Γ a ρ μ).bind fun v μ => match v.isExn k with
+    | some b => if k < 12 then .val (.bool b) μ else .wrong
+    | none => .wrong
+  | .exnArg a, ρ, μ => (evalE ap n Γ a ρ μ).bind fun v μ => match v with
+    | .block 0 (.exn _ :: w :: _) => .val w μ
+    | _ => .wrong
+  -- the literal has a global of its own, where it was put before the phrase was compiled (install_literal)
+  | .str s, _, μ => match (Γ.lits.lookup s).bind μ.globs with
+    | some (.str s') => if s' = s then .val (.str s) μ else .wrong
+    | _ => .wrong
+  | .arr es, ρ, μ => evalArgs ap n Γ es ρ μ fun vs μ => .val (.arr μ.next vs.length) (μ.new vs)
+  | .prim p es, ρ, μ => evalArgs ap n Γ es ρ μ fun vs μ => Ml.prim p vs μ
 
 /-- The arguments, last first; then `k` with their values, in order. -/
 def evalArgs (ap : Val → List Val → Store → Res) (n : Nat) (Γ : Ctx) : List Expr → Locals → Store → (List Val → Store → Res) → Res
@@ -302,7 +408,7 @@ def evalFields (ap : Val → List Val → Store → Res) (n : Nat) (Γ : Ctx) : 
   | (f, e) :: r, ρ => (f, fun μ => evalE ap n Γ e ρ μ) :: evalFields ap n Γ r ρ
 /-- The first arm that matches and whose `when` is true. -/
 def evalArms (ap : Val → List Val → Store → Res) (n : Nat) (Γ : Ctx) : List (Pat × Option Expr × Expr) → Val → Locals → Store → Res
-  | [], _, _, _ => .noMatch
+  | [], _, _, μ => .raised .noMatch μ
   | (p, g, b) :: r, v, ρ, μ => match p.fit Γ μ v with
     | none => .wrong
     | some none => evalArms ap n Γ r v ρ μ

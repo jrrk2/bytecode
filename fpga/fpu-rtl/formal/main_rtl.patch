@@ -1,0 +1,13 @@
+--- a/main_rtl.cpp	2026-12-29 12:58:51.796853283 +0000
++++ b/main_rtl.cpp	2026-12-29 12:58:51.819303272 +0000
+@@ -407,8 +407,8 @@
+                         case 10: fp_res = as_bits((double)(int32_t)(uint32_t)fp_a); break;
+                         default: {               // 11: toward zero, as OCaml's own cast
+                             double d = as_double(fp_a);
+-                            fp_res = (d >= -2147483648.0 && d <= 2147483647.0)
+-                                       ? (uint32_t)(int32_t)d : 0;
++                            // 2147483647.5 is in range: it is the truncated value that has to fit
++                            fp_res = fabs(d) < 2147483648.0 ? (uint32_t)(int32_t)d : 0;
+                             break;
+                         }
+                     }

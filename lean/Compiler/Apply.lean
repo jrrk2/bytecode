@@ -100,7 +100,7 @@ theorem new_cell {n : Nat} {tag : BitVec 8} {v : Nat → Value} {i : Nat} (hn : 
 theorem grab_few' {k0 n : Nat} {c : Fn} {caps : List String} {a : BitVec 18} {as : List Val} (hk : 1 ≤ k0) (h1 : F.get k0 = some (word (42 : Nat))) (h2 : F.get (k0 + 1) = some (word (n : Nat)))
     (hn : n + 1 = c.ps.length) (O : Ok F W μ σ) (en : σ.env = .block a) (o : W.obj a = some (.clo c k0 caps none)) (sl : Slots W σ σ.sp.toNat as) (ex : σ.extra.toNat + 1 = as.length)
     (few : as.length < c.ps.length) (pc : σ.pc = loc k0) (T : Tail W0 σ0 q [] (List.replicate as.length "") W { σ with extra := 0#8 })
-    (g : ∀ j y, k ≤ j → Post F W0 σ0 q [] (c.part as) μ y → Must F P j y) (nf : σ.step F.code ≠ .heapFull) : ∃ u, Step F σ (.next u) ∧ Must F P (k + 1) u := by
+    (g : ∀ j y, k ≤ j → Post F W0 σ0 q [] (.ret (c.part as)) μ y → Must F P j y) (nf : σ.step F.code ≠ .heapFull) : ∃ u, Step F σ (.next u) ∧ Must F P (k + 1) u := by
   have hps := ((O.mem a _ o).2.2.2.2.1).2
   have hsp := T.sp; simp only [List.length_replicate] at hsp
   obtain ⟨p, en', x, fr⟩ := T.frame
@@ -119,7 +119,7 @@ theorem grab_few' {k0 n : Nat} {c : Fn} {caps : List String} {a : BitVec 18} {as
       · exact G.code _
       · exact G.int _
       · exact O.env
-      · show G F W σ (σ.stack (σ.sp + BitVec.ofNat 15 i)); rw [← slot_sp]; exact O.stk (by omega) (by omega)) ⟨fun l h => (by cases h), fun _ _ h => (by cases h)⟩
+      · show G F W σ (σ.stack (σ.sp + BitVec.ofNat 15 i)); rw [← slot_sp]; exact O.stk (by omega) (by omega)) ⟨fun l _ h => (by cases h), fun _ _ h => (by cases h), id⟩
     ⟨sz, by rw [cell 0 (by omega)]; show Cell.val (.code (σ.pc - 1)) = _
             rw [pc, show loc k0 - 1 = loc (k0 - 1) by rw [show loc k0 = loc (k0 - 1) + 1 by rw [loc_one]; congr 1; omega, BitVec.add_sub_cancel]],
       by omega, few, ⟨a, by rw [cell 2 (by omega)]; exact congrArg Cell.val en, by simp only [World.add, if_neg ha]; exact o⟩,
@@ -130,7 +130,7 @@ theorem grab_few' {k0 n : Nat} {c : Fn} {caps : List String} {a : BitVec 18} {as
   have O2 : Ok F (W.add σ.hp (.pap c as k0 caps)) μ { allocd σ (4 + σ.extra.toNat) closureTag (papVal σ) with sp := σ.sp + BitVec.ofNat 15 (1 + σ.extra.toNat), extra := 0#8 } :=
     O'.regs rfl rfl rfl rfl O'.accu O'.env fun i h h' => O'.stk (by have h : (σ.sp + BitVec.ofNat 15 (1 + σ.extra.toNat)).toNat ≤ i := h; show σ.sp.toNat ≤ i; omega) h'
   have T2 : Tail W0 σ0 q [] [] (W.add σ.hp (.pap c as k0 caps)) { allocd σ (4 + σ.extra.toNat) closureTag (papVal σ) with sp := σ.sp + BitVec.ofNat 15 (1 + σ.extra.toNat), extra := 0#8 } :=
-    ⟨en, rfl, fun i v h => by simp at h, fun i h1 h2 => (T.below i h1 h2).trans (carry_add O _), T.frame⟩
+    ⟨en, rfl, fun i v h => by simp at h, fun i h1 h2 => (T.below i h1 h2).trans (carry_add O _), T.frame, T.trap⟩
   rcases back_ok (v := c.part as) O2 T2 ⟨σ.hp, k0, caps, rfl, by simp [World.add]⟩ with h | ⟨z, e, h⟩
   · exact absurd rfl h.1
   · refine ⟨z, run.eq ?_, g _ z (by omega) h⟩
@@ -139,7 +139,7 @@ theorem grab_few' {k0 n : Nat} {c : Fn} {caps : List String} {a : BitVec 18} {as
 theorem grab_few {k0 n : Nat} {c : Fn} {caps : List String} {a : BitVec 18} {as : List Val} (hk : 1 ≤ k0) (h1 : F.get k0 = some (word (42 : Nat))) (h2 : F.get (k0 + 1) = some (word (n : Nat)))
     (hn : n + 1 = c.ps.length) (O : Ok F W μ σ) (en : σ.env = .block a) (o : W.obj a = some (.clo c k0 caps none)) (sl : Slots W σ σ.sp.toNat as) (ex : σ.extra.toNat + 1 = as.length)
     (few : as.length < c.ps.length) (pc : σ.pc = loc k0) (T : Tail W0 σ0 q [] (List.replicate as.length "") W { σ with extra := 0#8 })
-    (g : ∀ j y, k ≤ j → Post F W0 σ0 q [] (c.part as) μ y → Must F P j y) : Must F P k σ := by
+    (g : ∀ j y, k ≤ j → Post F W0 σ0 q [] (.ret (c.part as)) μ y → Must F P j y) : Must F P k σ := by
   have run := grab_run h1 h2 (σ := σ) (by omega) (by have := ((O.mem a _ o).2.2.2.2.1).2; omega) pc
   by_cases full : σ.hp.toNat + (4 + σ.extra.toNat) + 1 > σ.limit.toNat
   · rw [if_pos full] at run
@@ -153,7 +153,7 @@ theorem grab_few {k0 n : Nat} {c : Fn} {caps : List String} {a : BitVec 18} {as 
     refine grab_few' hk h1 h2 hn O' e' o' ?_ (by rw [kp.extra]; exact ex) few (pc'.trans pc) ?_ g nf
     · rw [hs]; exact sl.kept kp (Nat.le_refl _) (by simp at hr; omega)
     · exact ⟨by rw [show ({ σ' with extra := 0#8 } : Spec).sp.toNat = σ.sp.toNat from hs]; exact T.sp, rfl, fun i v h => by simp at h,
-        T.below.trans (σ := { σ with extra := 0#8 }) (τ := { σ' with extra := 0#8 }) (n := 0) ⟨hs, rfl, kp.env, kp.stack⟩ (by simp; omega), T.frame⟩
+        T.below.trans (σ := { σ with extra := 0#8 }) (τ := { σ' with extra := 0#8 }) (n := 0) ⟨hs, rfl, kp.env, kp.stack, kp.trap⟩ (by simp; omega), T.frame, kp.trap.trans T.trap⟩
   · obtain ⟨u, st, m⟩ := grab_few' hk h1 h2 hn O en o sl ex few pc T g (fun h => by rw [run.2, if_neg full] at h; exact absurd h (by unfold Spec.ret; split <;> (try split) <;> simp))
     exact .step st m
 
@@ -192,7 +192,7 @@ theorem run_body (C : ∀ e : Expr, e.ok → Correct F ap N e) {c : Fn} {k0 : Na
     generalize evalE ap N c.Γ c.b (inside c.Γ c.ps c.ρ c.grp as) μ = r
     intro D
     have D : Ends F P N (Post F W0 σ0 q bs) k (r.bind .val) := by cases r <;> exact D
-    refine (D.bind fun v μ' j y hj hy D => ?_)
+    refine D.bind (fun v μ' j y hj hy D => ?_) fun v μ' y h => h.elim T.raised (·.2)
     rcases hy with ⟨W1, τ, hy, rv, kp, O1⟩ | ⟨_, h⟩
     · exact Must.return x1.wf rfl hy O1 (T.kept kp) rv (ag.right (by have := x1.le; omega)) fun j y hj h => D j y hj h
     · exact D j y (Nat.le_refl _) h
@@ -210,7 +210,7 @@ theorem restart_ok {k0 : Nat} {c : Fn} {caps : List String} {a : BitVec 18} {had
     (O : Ok F W μ σ) (en : σ.env = .block a) (o : W.obj a = some (.pap c had k0 caps)) (hk : 1 ≤ k0) (sl : Slots W σ σ.sp.toNat as) (ex : σ.extra.toNat + 1 = as.length)
     (pc : σ.pc = loc (k0 - 1)) (hl : σ.sp.toNat + as.length ≤ 2 ^ 15 - 1)
     (g : ∀ y, y.pc = loc k0 → (∃ b, y.env = .block b ∧ W.obj b = some (.clo c k0 caps none)) → y.sp.toNat + had.length = σ.sp.toNat → y.extra.toNat + 1 = had.length + as.length →
-      Slots W y y.sp.toNat (had ++ as) → (∀ i, σ.sp.toNat ≤ i → i < 2 ^ 15 → y.stack (slot i) = σ.stack (slot i)) → Ok F W μ y → Must F P (k + 1) y) : Must F P k σ := by
+      Slots W y y.sp.toNat (had ++ as) → (∀ i, σ.sp.toNat ≤ i → i < 2 ^ 15 → y.stack (slot i) = σ.stack (slot i)) → Ok F W μ y → y.trap = σ.trap → Must F P (k + 1) y) : Must F P k σ := by
   rcases room_or σ with rm | f
   case inr => exact .full f
   have rm : 256 ≤ σ.sp.toNat := rm
@@ -248,7 +248,7 @@ theorem restart_ok {k0 : Nat} {c : Fn} {caps : List String} {a : BitVec 18} {had
       unfold lay; rw [if_neg]
       rw [BitVec.toNat_sub, hsp, slot_nat h']; omega
     generalize hL : lay σ.stack (σ.sp - BitVec.ofNat 15 had.length) had.length (fun i => (σ.heap (cellAt a (3 + i))).get) = L at lay1 lay2
-    refine .step (u := { σ with pc := loc k0, sp := σ.sp - BitVec.ofNat 15 had.length, env := .block b, extra := BitVec.ofNat 8 (σ.extra.toNat + had.length), stack := L }) (S.eq ?_) (g _ rfl ⟨b, rfl, ob⟩ ?_ ?_ ?_ lay2 ?_)
+    refine .step (u := { σ with pc := loc k0, sp := σ.sp - BitVec.ofNat 15 had.length, env := .block b, extra := BitVec.ofNat 8 (σ.extra.toNat + had.length), stack := L }) (S.eq ?_) (g _ rfl ⟨b, rfl, ob⟩ ?_ ?_ ?_ lay2 ?_ rfl)
     · simp only [exec, en, eh, nn, a3, a4, f2]
       rw [if_pos ⟨by omega, cr, rfl, all⟩, pc, loc_one, show k0 - 1 + 1 = k0 by omega, ← hL]; rfl
     · show (σ.sp - BitVec.ofNat 15 had.length).toNat + _ = _; omega
@@ -291,23 +291,23 @@ theorem with_round (body) (m : Nat) (c : Fn) (had args : List Val) (μ : Store) 
 
 /-- **Applying a function is right**, if the code generator is right about the bodies. -/
 theorem rounds_ok (C : ∀ e : Expr, e.ok → Correct F ap N e) : ∀ (m : Nat) (v : Val) (args bs : List Val) (y : Spec) (q : Nat) (W : World) (μ : Store) (k : Nat), args ≠ [] → args.length ≤ m →
-    NotFn v ∨ (Enters W v (args ++ bs) q y ∧ Ok F W μ y ∧ Below W0 σ0 (q + args.length + bs.length) W y ∧ ∃ p en x, Frame σ0 (q + args.length + bs.length) p en x) →
+    NotFn v ∨ (Enters W v (args ++ bs) q y ∧ Ok F W μ y ∧ Below W0 σ0 (q + args.length + bs.length) W y ∧ (∃ p en x, Frame σ0 (q + args.length + bs.length) p en x) ∧ y.trap = σ0.trap) →
     Ends F P N (Post F W0 σ0 (q + args.length) bs) k (rounds (fun Γ ps b ρ grp args μ => evalE ap N Γ b (inside Γ ps ρ grp args) μ) m v args μ) → Must F P k y := by
   intro m
   induction m with
   | zero => intro v args bs y q W μ k ne l _ _; exact absurd (List.length_eq_zero_iff.mp (by omega)) ne
   | succ m ih =>
     intro v args bs y q W μ k ne l h D
-    rcases h with h | ⟨ent, O, bl, p, en', x, fr⟩
+    rcases h with h | ⟨ent, O, bl, ⟨p, en', x, fr⟩, tr⟩
     · cases v <;> first | exact absurd h id | (simp only [rounds] at D; exact D.elim)
     have hr := fr.room
     have hargs : 0 < args.length := List.length_pos_iff.mpr ne
     -- once all the arguments there are are on the stack
     have direct : ∀ (y : Spec) (k : Nat) (c : Fn) (had : List Val) (k0 : Nat) (caps : List String) (a : BitVec 18), y.env = .block a → W.obj a = some (.clo c k0 caps none) → y.pc = loc k0 →
         y.sp.toNat + had.length = q → y.extra.toNat + 1 = had.length + (args ++ bs).length → (had.length < c.ps.length ∨ had = []) → Slots W y y.sp.toNat (had ++ (args ++ bs)) →
-        Ok F W μ y → Below W0 σ0 (q + args.length + bs.length) W y →
+        Ok F W μ y → Below W0 σ0 (q + args.length + bs.length) W y → y.trap = σ0.trap →
         Ends F P N (Post F W0 σ0 (q + args.length) bs) k (rounds.round (fun Γ ps b ρ grp args μ => evalE ap N Γ b (inside Γ ps ρ grp args) μ) m c.Γ c.ps c.b c.ρ c.grp (had ++ args) μ) → Must F P k y := by
-      intro y k c had k0 caps a en o pc sp ex hd sl O bl D
+      intro y k c had k0 caps a en o pc sp ex hd sl O bl tr D
       obtain ⟨_, _, mo⟩ := O.mem a _ o
       obtain ⟨_, _, hps, _, code, _⟩ := mo
       have hhad : had.length < c.ps.length := hd.elim id fun h => by rw [h]; exact hps.1
@@ -325,10 +325,10 @@ theorem rounds_ok (C : ∀ e : Expr, e.ok → Correct F ap N e) : ∀ (m : Nat) 
         · subst hb
           simp only [List.length_nil, Nat.add_zero] at bl fr ex few'
           obtain ⟨g1, g2, g3⟩ := cw (by omega)
-          refine grab_few g1 g2 g3 (by omega) O en o sl' (by simp; omega) few pc ⟨by simp; omega, rfl, fun i v h => by simp at h, bl, p, en', x, fr⟩ fun j z hj hz => D j z hj hz
+          refine grab_few g1 g2 g3 (by omega) O en o sl' (by simp; omega) few pc ⟨by simp; omega, rfl, fun i v h => by simp at h, bl, ⟨p, en', x, fr⟩, tr⟩ fun j z hj hz => D j z hj hz
         · refine D k y (Nat.le_refl _) ?_
-          unfold Post; rw [if_neg hb]
-          refine .inr ⟨W, O, .direct c (had ++ args) k0 caps a ?_ en o pc (by simp; omega) (by simp; omega) (.inl few) (by rw [List.append_assoc]; exact sl), bl⟩
+          rw [Post.ret]; rw [if_neg hb]
+          refine .inr ⟨W, O, .direct c (had ++ args) k0 caps a ?_ en o pc (by simp; omega) (by simp; omega) (.inl few) (by rw [List.append_assoc]; exact sl), bl, tr⟩
           unfold Fn.with; rw [if_neg (by simp [ne])]; rfl
       · rw [if_neg few] at D
         have few' := few; simp only [List.length_append] at few'
@@ -336,12 +336,12 @@ theorem rounds_ok (C : ∀ e : Expr, e.ok → Correct F ap N e) : ∀ (m : Nat) 
         have hlen : ((had ++ args).drop c.ps.length ++ bs).length + c.ps.length = y.extra.toNat + 1 := by simp; omega
         have cut : had ++ (args ++ bs) = (had ++ args).take c.ps.length ++ ((had ++ args).drop c.ps.length ++ bs) := by
           rw [← List.append_assoc, ← List.append_assoc (List.take _ _), List.take_append_drop]
-        have go : ∀ k (y' : Spec), y'.sp = y.sp → y'.env = y.env → y'.stack = y.stack → y'.extra.toNat = ((had ++ args).drop c.ps.length ++ bs).length → Ok F W μ y' →
+        have go : ∀ k (y' : Spec), y'.sp = y.sp → y'.env = y.env → y'.stack = y.stack → y'.trap = y.trap → y'.extra.toNat = ((had ++ args).drop c.ps.length ++ bs).length → Ok F W μ y' →
             Ends F P N (Post F W0 σ0 (y.sp.toNat + c.ps.length) ((had ++ args).drop c.ps.length ++ bs)) k (evalE ap N c.Γ c.b (inside c.Γ c.ps c.ρ c.grp ((had ++ args).take c.ps.length)) μ) →
             Must F P k (y'.at (if c.ps.length > 1 then k0 + 2 else k0)) := by
-          intro k y' e1 e2 e3 e4 O' D
+          intro k y' e1 e2 e3 et e4 O' D
           have q2 : y.sp.toNat + c.ps.length + ((had ++ args).drop c.ps.length ++ bs).length = q + args.length + bs.length := by simp; omega
-          refine run_body C rfl O' (e2.trans en) o (as := (had ++ args).take c.ps.length) (by simp; omega) ?_ ⟨by simp [e1], e4, ?_, ?_, p, en', x, ?_⟩ D
+          refine run_body C rfl O' (e2.trans en) o (as := (had ++ args).take c.ps.length) (by simp; omega) ?_ ⟨by simp [e1], e4, ?_, ?_, ⟨p, en', x, ?_⟩, et.trans tr⟩ D
           · intro i v hv; rw [e1, e3]
             exact sl i v (by rw [cut, List.getElem?_append_left (List.getElem?_eq_some_iff.mp hv).1]; exact hv)
           · intro i v hv; rw [e3, Nat.add_assoc]
@@ -358,13 +358,13 @@ theorem rounds_ok (C : ∀ e : Expr, e.ok → Correct F ap N e) : ∀ (m : Nat) 
             have e : (F.code (y.pc + 1)).toNat = c.ps.length - 1 := by rw [pc, loc_one, (F.of_get g3).1]; exact word_nat (by omega)
             rw [at_self pc] at S
             have hx := y.extra.isLt
-            have := go (k + 1) { y with extra := BitVec.ofNat 8 (y.extra.toNat - (c.ps.length - 1)) } rfl rfl rfl
+            have := go (k + 1) { y with extra := BitVec.ofNat 8 (y.extra.toNat - (c.ps.length - 1)) } rfl rfl rfl rfl
               (by show (BitVec.ofNat 8 (y.extra.toNat - (c.ps.length - 1))).toNat = _; rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega)]; omega)
               (O.regs rfl rfl rfl rfl O.accu O.env fun i h h' => O.stk h h') (D _ (by omega))
             rw [if_pos g] at this
             refine .step (S.eq ?_) this
             simp only [exec, e]; rw [if_pos (by omega), pc, loc_two]; rfl
-          · have := go k y rfl rfl rfl (by omega) O (D _ (Nat.le_refl _))
+          · have := go k y rfl rfl rfl rfl (by omega) O (D _ (Nat.le_refl _))
             rw [if_neg g, at_self pc] at this; exact this
         refine grab k fun k' hk' => ?_
         have D := D.later hk'
@@ -377,17 +377,20 @@ theorem rounds_ok (C : ∀ e : Expr, e.ok → Correct F ap N e) : ∀ (m : Nat) 
         | cons r0 rr =>
           rw [hrest] at D
           have hl : (r0 :: rr).length = had.length + args.length - c.ps.length := by rw [← hrest]; simp
-          refine D.bind fun v μ' j z hj hz D => ?_
-          unfold Post at hz; rw [if_neg (by simp)] at hz
+          refine D.bind (fun v μ' j z hj hz D => ?_) fun v μ' z h => ?_
+          case refine_2 =>
+            have h : Raised F W0 σ0 _ v μ' z := h
+            rw [List.length_append, ← Nat.add_assoc, show y.sp.toNat + c.ps.length + (r0 :: rr).length = q + args.length by omega] at h; exact h
+          rw [Post.ret] at hz; rw [if_neg (by simp)] at hz
           have q3 : y.sp.toNat + c.ps.length + (r0 :: rr).length = q + args.length := by omega
-          rcases hz with h | ⟨W', o1, o2, o3⟩
+          rcases hz with h | ⟨W', o1, o2, o3, o4⟩
           · exact ih v (r0 :: rr) bs z (y.sp.toNat + c.ps.length) W μ' j (by simp) (by omega) (.inl h) (by rw [q3]; exact D)
           · rw [List.length_append, ← Nat.add_assoc, q3] at o3
-            exact ih v (r0 :: rr) bs z (y.sp.toNat + c.ps.length) W' μ' j (by simp) (by omega) (.inr ⟨o2, o1, by rw [q3]; exact o3, p, en', x, by rw [q3]; exact fr⟩) (by rw [q3]; exact D)
+            exact ih v (r0 :: rr) bs z (y.sp.toNat + c.ps.length) W' μ' j (by simp) (by omega) (.inr ⟨o2, o1, by rw [q3]; exact o3, ⟨p, en', x, by rw [q3]; exact fr⟩, o4⟩) (by rw [q3]; exact D)
     cases ent with
     | direct c had k0 caps a e en o pc sp ex hd s =>
       subst e; rw [with_round] at D
-      exact direct y k c had k0 caps a en o pc sp ex hd s O bl D
+      exact direct y k c had k0 caps a en o pc sp ex hd s O bl tr D
     | waits c had k0 caps a e en o pc sp ex s =>
       subst e
       obtain ⟨_, _, n1, _, pos, few, ⟨b, _, ob⟩, _⟩ := O.mem a _ o
@@ -397,8 +400,8 @@ theorem rounds_ok (C : ∀ e : Expr, e.ok → Correct F ap N e) : ∀ (m : Nat) 
       have cw : 1 ≤ k0 ∧ F.get (k0 - 1) = some (word (41 : Nat)) := by
         cases code with
         | mk s t Q w0 n0 h1 => simp only [hide_len] at h1; exact ⟨(h1 (by omega)).1, (h1 (by omega)).2.1⟩
-      refine restart_ok cw.2 O en o cw.1 (by rw [sp]; exact s) ex pc (by simp; omega) fun z pc' ⟨b', en', o'⟩ sp' ex' sl' st' O' => ?_
-      refine direct z (k + 1) c had k0 caps b' en' o' pc' (by omega) ex' (.inl few) sl' O' (fun i h1 h2 => by rw [st' i (by omega) (by omega)]; exact bl i h1 h2) (D.later (by omega))
+      refine restart_ok cw.2 O en o cw.1 (by rw [sp]; exact s) ex pc (by simp; omega) fun z pc' ⟨b', en', o'⟩ sp' ex' sl' st' O' tr' => ?_
+      refine direct z (k + 1) c had k0 caps b' en' o' pc' (by omega) ex' (.inl few) sl' O' (fun i h1 h2 => by rw [st' i (by omega) (by omega)]; exact bl i h1 h2) (tr'.trans tr) (D.later (by omega))
 
 /-- Applying functions is right, by induction on how deep the calls go. -/
 theorem apply_ok (C : ∀ n, ApOk F (apply n) n → ∀ e : Expr, e.ok → Correct F (apply n) (n + 1) e) : ∀ n, ApOk F (apply n) n

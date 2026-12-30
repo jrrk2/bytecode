@@ -13,7 +13,7 @@
 
    The language: integers and booleans; + - * / mod; = <> < > <= >=;
    if/then/else; let [rec] f x y = e [in e]; fun x y -> e; try e with _ ->
-   e (or "with m ->" to see the message); application by juxtaposition;
+   e (or "with x ->" to have the exception); application by juxtaposition;
    parentheses.  Top-level lets extend the session.
 
    Two ways in, one session: typing at the UART (echo, backspace), and UDP
@@ -119,7 +119,11 @@ let newline () = if not !to_net || !to_tcp then putc '\r'; putc '\n'
 let rec put_nat n =
   if n >= 10 then put_nat (n / 10);
   putc (char_of_int (48 + n mod 10))
-let put_int n = if n < 0 then begin putc '-'; put_nat (- n) end else put_nat n
+(* n <= 0, without its sign: -n is no 31-bit integer if n is the least one *)
+let rec put_neg n =
+  if n <= 0 - 10 then put_neg (n / 10);
+  putc (char_of_int (48 - n mod 10))
+let put_int n = if n < 0 then begin putc '-'; put_neg n end else put_nat n
 
 (* The DHCP client's log (dhcp.ml's names), always to the UART. *)
 let uart_putc c = io_write uart (int_of_char c)
@@ -425,6 +429,116 @@ let symbol_len i =
 
 type 'a result = Ok of 'a | Err of string
 
+(* ---- decimal to double, correctly rounded ----
+   A decimal with at most 15 digits and a power of ten up to 22 is one exact float multiplied or divided by another, so the FPU rounds it
+   once and right: 1.14 is 114 / 100.  For the rest: the value is u / v with u and v integers, scaled by a power of two until 1 <= u/v < 2;
+   long division gives the 53 bits of the significand, and what is left says which way to round.  Integers are 12 bits to an element. *)
+external make_int_array : int -> int -> int array = "caml_make_vect"
+let big_size = 420
+let big_n b = array_get b big_size        (* how many elements are used; the last element says *)
+let big_of n =
+  let b = make_int_array (big_size + 1) 0 in
+  array_set b 0 n; array_set b big_size 1; b
+(* b := b * k + c; k and c are at most 4096 *)
+let big_muladd b k c =
+  let carry = ref c and n = big_n b in
+  for i = 0 to n - 1 do
+    let t = array_get b i * k + !carry in
+    array_set b i (t land 4095); carry := t lsr 12
+  done;
+  if !carry > 0 then begin array_set b n !carry; array_set b big_size (n + 1) end
+let big_shl b k =
+  let limbs = k / 12 in
+  big_muladd b (1 lsl (k mod 12)) 0;
+  if limbs > 0 then begin
+    let n = big_n b in
+    for j = 1 to n do array_set b (n - j + limbs) (array_get b (n - j)) done;
+    for j = 0 to limbs - 1 do array_set b j 0 done;
+    array_set b big_size (n + limbs)
+  end
+let big_bits b =
+  let rec bits x = if x = 0 then 0 else 1 + bits (x lsr 1) in
+  let n = big_n b in 12 * (n - 1) + bits (array_get b (n - 1))
+(* below 0, 0 or above 0, as a is below, the same as or above b *)
+let big_cmp a b =
+  let na = big_n a and nb = big_n b in
+  if na <> nb then na - nb
+  else begin
+    let rec go i = if i < 0 then 0 else if array_get a i <> array_get b i then array_get a i - array_get b i else go (i - 1) in
+    go (na - 1)
+  end
+(* a := a - b, where b is not above a *)
+let big_sub a b =
+  let na = big_n a and nb = big_n b in
+  let borrow = ref 0 in
+  for i = 0 to na - 1 do
+    let t = array_get a i - !borrow - (if i < nb then array_get b i else 0) in
+    if t < 0 then begin array_set a i (t + 4096); borrow := 1 end
+    else begin array_set a i t; borrow := 0 end
+  done;
+  let rec top n = if n > 1 && array_get a (n - 1) = 0 then top (n - 1) else n in
+  array_set a big_size (top na)
+let rec big_pow10 b k =
+  if k >= 3 then begin big_muladd b 1000 0; big_pow10 b (k - 3) end
+  else if k > 0 then begin big_muladd b 10 0; big_pow10 b (k - 1) end
+let rec times x f k = if k <= 0 then x else times (x *. f) f (k - 1)
+
+(* u / v, neither 0; both are used up *)
+let big_ratio u v =
+  let s = ref (big_bits u - big_bits v) in
+  (if !s > 0 then big_shl v !s else big_shl u (0 - !s));
+  (if big_cmp u v < 0 then begin big_shl u 1; s := !s - 1 end);
+  (* u/v * 2^s: 53 bits, but fewer below 2^-1022 *)
+  let p = if !s >= 0 - 1022 then 53 else !s + 1075 in
+  if p < 0 then 0.0
+  else begin
+    let q = ref 0.0 and odd = ref false in
+    for _i = 1 to p do
+      (if big_cmp u v >= 0 then begin big_sub u v; q := !q *. 2.0 +. 1.0; odd := true end
+       else begin q := !q *. 2.0; odd := false end);
+      big_shl u 1
+    done;
+    let c = big_cmp u v in
+    (if c > 0 || (c = 0 && !odd) then q := !q +. 1.0);
+    let e = !s - p + 1 in
+    if e >= 0 then times !q 2.0 e else times !q 0.5 (0 - e)
+  end
+
+(* the digits at from .. upto - 1 of the line, perhaps with a point among them, times 10^ex *)
+let read_decimal from upto ex =
+  let m = ref 0.0 and nd = ref 0 and e = ref ex and point = ref false and more = ref false in
+  for i = from to upto - 1 do
+    let c = char_at i in
+    if c = 46 then point := true
+    else begin
+      (if !nd > 0 || c <> 48 then begin
+         if !nd < 780 then begin
+           nd := !nd + 1;
+           if !nd <= 15 then m := !m *. 10.0 +. float_of_int (c - 48)
+         end else begin                     (* no halfway point has this many digits: all that counts is whether the rest is 0 *)
+           (if c <> 48 then more := true);
+           e := !e + 1
+         end
+       end);
+      if !point then e := !e - 1
+    end
+  done;
+  if !nd = 0 then 0.0
+  else if !nd <= 15 && !e >= 0 - 22 && !e <= 22 then
+    (if !e >= 0 then !m *. times 1.0 10.0 !e else !m /. times 1.0 10.0 (0 - !e))
+  else if !nd + !e > 310 then 1.0 /. 0.0
+  else if !nd + !e < 0 - 330 then 0.0
+  else begin
+    let u = big_of 0 and v = big_of 1 and n = ref 0 in
+    for i = from to upto - 1 do
+      let c = char_at i in
+      if c <> 46 && (!n > 0 || c <> 48) && !n < 780 then begin n := !n + 1; big_muladd u 10 (c - 48) end
+    done;
+    (if !more then begin big_muladd u 10 1; e := !e - 1 end);
+    (if !e >= 0 then big_pow10 u !e else big_pow10 v (0 - !e));
+    big_ratio u v
+  end
+
 let tokenize () =
   let rec go i acc =
     if i >= !line_len then Ok (rev acc [])
@@ -441,26 +555,19 @@ let tokenize () =
         go !j (TInt !n :: acc)
       end
       else if is_digit c then begin
-        let j = ref i and n = ref 0 and big = ref 0.0 in
+        let j = ref i and n = ref 0 in
         while !j < !line_len && is_digit (char_at !j) do
-          n := !n * 10 + (char_at !j - 48);
-          big := !big *. 10.0 +. float_of_int (char_at !j - 48);   (* the same digits as a float: an int is 31 bits here *)
-          j := !j + 1
+          n := !n * 10 + (char_at !j - 48); j := !j + 1
         done;
         (* a point with a digit after it, or a point at the end as OCaml
            allows in "1.", makes this a float rather than an int; so does an exponent, 1e18 *)
-        let is_float = ref false and mant = ref !big in
+        let is_float = ref false and ex = ref 0 in
         (if !j < !line_len && char_at !j = 46 then begin
            is_float := true;
            j := !j + 1;
-           let frac = ref 0.0 and scale = ref 1.0 in
-           while !j < !line_len && is_digit (char_at !j) do
-             scale := !scale *. 10.0;
-             frac := !frac *. 10.0 +. float_of_int (char_at !j - 48);
-             j := !j + 1
-           done;
-           mant := !mant +. (if flt_eq !scale 1.0 then 0.0 else !frac /. !scale)
+           while !j < !line_len && is_digit (char_at !j) do j := !j + 1 done
          end);
+        let upto = !j in
         (if !j + 1 < !line_len && (char_at !j = 101 || char_at !j = 69)
             && (is_digit (char_at (!j + 1))
                 || ((char_at (!j + 1) = 45 || char_at (!j + 1) = 43) && !j + 2 < !line_len && is_digit (char_at (!j + 2)))) then begin
@@ -468,11 +575,13 @@ let tokenize () =
            j := !j + 1;
            let neg = char_at !j = 45 in
            (if char_at !j = 45 || char_at !j = 43 then j := !j + 1);
-           let ex = ref 0 in
-           while !j < !line_len && is_digit (char_at !j) do ex := !ex * 10 + (char_at !j - 48); j := !j + 1 done;
-           for _i = 1 to !ex do mant := (if neg then !mant /. 10.0 else !mant *. 10.0) done
+           while !j < !line_len && is_digit (char_at !j) do
+             (if !ex < 100000 then ex := !ex * 10 + (char_at !j - 48));
+             j := !j + 1
+           done;
+           if neg then ex := 0 - !ex
          end);
-        if !is_float then go !j (TFloat !mant :: acc) else go !j (TInt !n :: acc)
+        if !is_float then go !j (TFloat (read_decimal i upto !ex) :: acc) else go !j (TInt !n :: acc)
       end else if is_alpha c then begin
         let j = ref i in
         while !j < !line_len && (is_alpha (char_at !j) || is_digit (char_at !j)) do j := !j + 1 done;
@@ -497,6 +606,10 @@ let tokenize () =
             if e = 120 && !j + 3 < !line_len && is_hex (char_at (!j + 2)) && is_hex (char_at (!j + 3)) then begin
               (* \xHH *)
               bytes_set b !n (char_of_int (hex_val (char_at (!j + 2)) * 16 + hex_val (char_at (!j + 3))));
+              n := !n + 1; j := !j + 4
+            end else if !j + 3 < !line_len && is_digit e && is_digit (char_at (!j + 2)) && is_digit (char_at (!j + 3)) then begin
+              (* \ddd *)
+              bytes_set b !n (char_of_int (((e - 48) * 100 + (char_at (!j + 2) - 48) * 10 + char_at (!j + 3) - 48) land 255));
               n := !n + 1; j := !j + 4
             end else begin
               let v = if e = 110 then 10 else if e = 98 then 8 else if e = 114 then 13
@@ -525,7 +638,8 @@ let tokenize () =
         while !j < !line_len && (is_alpha (char_at !j) || is_digit (char_at !j)) do j := !j + 1 done;
         go !j (TId (substring i !j) :: acc)
       end else begin
-        let n = symbol_len i in
+        (* [| is a token: the bar does not go with an operator after it, as in [|-1|] and [|!r|] *)
+        let n = if c = 124 && i > 0 && char_at (i - 1) = 91 && i + 1 < !line_len && char_at (i + 1) <> 124 then 1 else symbol_len i in
         if n = 0 then Err "unexpected character"
         else go (i + n) (TSym (substring i (i + n)) :: acc)
       end
@@ -545,7 +659,7 @@ type expr =
   | Fun of string * expr
   | App of expr * expr
   | Let of bool * string * expr * expr    (* rec?, name, bound, body *)
-  | Try of expr * string * expr           (* try e with x -> e: x names the message *)
+  | Try of expr * string * expr           (* try e with x -> e: x names the exception *)
   | Tuple of expr list
   (* a constructor and its arguments: [] and :: are the list ones, which the
      parser writes for [] and for x :: xs and [a; b; c] *)
@@ -763,6 +877,11 @@ and parse_pat_list toks =
     | t :: rest2 when is_sym t "]" -> Ok (PCon ("::", [q; PCon ("[]", [])]), rest2)
     | _ -> Err "expected ; or ] in a list pattern"
 
+(* LetRecs (_, Var _) is how a definition is written: an expression that ends so must not be taken for one *)
+let no_def body = match body with
+  | Var _ -> Let (false, "_", Int 0, body)
+  | _ -> body
+
 let rec parse_expr toks = match toks with
   | t :: rest when is_kw t "let" -> parse_let rest true
   | t :: rest when is_kw t "if" ->
@@ -782,7 +901,7 @@ let rec parse_expr toks = match toks with
               | Err e -> Err e
               | Ok (b, rest3) -> Ok (If (c, a, b), rest3))
            | _ -> Ok (If (c, a, Int 0), rest))
-  (* try e with _ -> e2, or "with x -> e2" to bind the failure's message:
+  (* try e with _ -> e2, or "with x -> e2" to bind the exception, x : exn:
      an error anywhere in e -- division by zero, an unbound name, a bad
      operand -- gives e2 instead.  The machine's own exceptions are what
      this is built on: see io/exc.ml. *)
@@ -944,7 +1063,7 @@ and parse_let toks need_in =
            | t3 :: rest4 when is_kw t3 "in" ->
              (match parse_seq rest4 with
               | Err e -> Err e
-              | Ok (body, rest5) -> Ok (LetRecs (group, body), rest5))
+              | Ok (body, rest5) -> Ok (LetRecs (group, no_def body), rest5))
            | _ -> if need_in then Err ("expected in" ^^ found rest3) else Ok (LetRecs (group, Var name), rest3))
       else
         (match parse_and_bindings rest2 [] with
@@ -963,7 +1082,10 @@ and parse_let toks need_in =
     | t :: rest when is_kw t "in" ->
       (match parse_seq rest with
        | Err e -> Err e
-       | Ok (body, rest) -> Ok (Let (recursive, name, bound, body), rest))
+       | Ok (body, rest) ->
+         match body with
+         | Var v when string_equal v name && not recursive -> Ok (bound, rest)      (* let x = e in x is e *)
+         | _ -> Ok (Let (recursive, name, bound, (if recursive then no_def body else body)), rest))
     | _ -> if need_in then Err ("expected in" ^^ found rest)
       else Ok (Let (recursive, name, bound, Var name), rest)
 
@@ -1010,7 +1132,10 @@ and parse_exn_arms toks =
       | TId a :: r when not (keyword a) && not (is_ctor a) -> (Some a, r)
       | TSym a :: r when string_equal a "_" -> (None, r)
       | _ -> (None, rest) in
-    (match expect rest "->" with
+    (match (match arg with
+            | Some v when not (string_equal v "_") && (string_equal c "Match_failure" || string_equal c "Assert_failure") ->
+              Err (c ^^ " _: its argument is not a string, and cannot be named here")
+            | _ -> expect rest "->") with
      | Err e -> Err e
      | Ok rest ->
        match parse_seq rest with
@@ -1279,7 +1404,7 @@ and parse_atom toks = match toks with
   | TSym x :: rest when string_equal x "~-." ->
     (match parse_atom rest with
      | Err e -> Err e
-     | Ok (a, rest) -> Ok (Binop ("-.", Float 0.0, a), rest))
+     | Ok (a, rest) -> Ok (Binop ("-.", Float (~-. 0.0), a), rest))       (* 0. -. x would be 0., not -0., for x = 0. *)
   | TSym x :: rest when string_equal x "~-" ->
     (match parse_atom rest with
      | Err e -> Err e
@@ -1463,8 +1588,13 @@ let parse_typedecl toks =
            (match parse_tyexp rest2 with
             | Err e -> Err e
             | Ok (te, rest3) ->
-              (* C of a * b takes two arguments, not one pair *)
-              let l = match te with TETuple parts -> parts | _ -> [te] in
+              (* C of a * b takes two arguments, not one pair; C of (a * b) takes one, a pair: the parenthesis
+                 that opens the type is closed at its very end *)
+              let one = match rest2 with
+                | t2 :: r when is_sym t2 "(" ->
+                  (match skip_ty r 1 with Some r2 -> count_list r2 = count_list rest3 | None -> false)
+                | _ -> false in
+              let l = match te with TETuple parts when not one -> parts | _ -> [te] in
               more ((c, l) :: acc) rest3)
          | TId c :: rest2 when is_ctor c -> more ((c, []) :: acc) rest2
          (* the usual slip: false, true, or any other ordinary name, which
@@ -1474,7 +1604,14 @@ let parse_typedecl toks =
          | _ -> Err "expected a constructor name"
        and more acc toks = match toks with
          | t :: rest2 when is_sym t "|" -> arms rest2 acc
-         | _ -> Ok (name, ps, rev_acc acc [], [], toks) in
+         | _ ->
+           (* the tag of a block is a byte, and those from 246 up are the machine's: closures, strings, ... *)
+           let rec blocks l = match l with
+             | [] -> 0
+             | (_, []) :: r -> blocks r
+             | _ :: r -> 1 + blocks r in
+           if blocks acc > 246 then Err ("too many constructors with arguments in type " ^^ name ^^ ": at most 246")
+           else Ok (name, ps, rev_acc acc [], [], toks) in
        arms rest [])
   | _ -> Err "expected a type name"
 
@@ -1932,7 +2069,7 @@ let rec infer env e = match e with
      | Err m -> Err m
      | Ok tb ->
        let henv = if string_equal name "_" then env
-                  else (name, Forall ([], TString)) :: env in
+                  else (name, Forall ([], TCon ("exn", []))) :: env in
        match infer henv handler with
        | Err m -> Err m
        | Ok th -> match unify tb th with Err m -> Err m | Ok () -> Ok tb)
@@ -2061,7 +2198,15 @@ let rec infer env e = match e with
     let rec go l = match l with
       | [] -> Ok (TCon ("exn", []))
       | a :: r -> (match infer env a with Err m -> Err m | Ok _ -> go r) in
-    go args
+    (match args with
+     | [] when not_b (exn_has_arg c) -> go args
+     | [a] when string_equal c "Failure" || string_equal c "Invalid_argument" || string_equal c "Sys_error" ->
+       (* a handler reads it as a string *)
+       (match infer env a with
+        | Err m -> Err m
+        | Ok ta -> match unify TString ta with Err m -> Err m | Ok () -> go [])
+     | _ :: _ when string_equal c "Match_failure" || string_equal c "Assert_failure" -> go args
+     | _ -> Err (c ^^ " is used with the wrong number of arguments"))
   | Con (c, args) ->
     (match ctor_types c with
      | Err m -> Err m
@@ -2449,7 +2594,7 @@ and tyvars_list l acc = match l with [] -> acc | t :: r -> tyvars_list r (tyvars
    has about 560, this file compiled by itself over 1100 and growing -- and the session's builtins, definitions and literals come after.
    They used to start at 1024, which the self-compiled image outgrew: its literals (the prompt "# " among them) were overwritten by the
    first builtin's argument.  2048 leaves a margin; the proper fix is for the core to say how many the running image has (TODO). *)
-let globals_max = 8192
+let globals_max = 8191    (* and the last slot, 8191, is the machine's: the exception it raises for an index out of bounds *)
 let next_global = ref 2048
 let doorway = ref (0 - 1)
 
@@ -2776,7 +2921,9 @@ let rec lit_slot l t = match l with
 
 let rec flit_slot l (t : float) = match l with
   | [] -> 0 - 1
-  | (u, k) :: r -> if flt_eq u t then k else flit_slot r t
+  | (u, k) :: r ->
+    (* 0. and -0. are equal, but not the same *)
+    if flt_eq u t && (not (flt_eq t 0.0) || flt_eq (1.0 /. u) (1.0 /. t)) then k else flit_slot r t
 
 let rec floats_in e acc = match e with
   | Float f -> f :: acc
@@ -3723,9 +3870,11 @@ let rec install_floats l = match l with
   | v :: r ->
     (if flit_slot !float_lits v < 0 then begin
        let k = !next_global in
-       next_global := k + 1;
-       float_lits := (v, k) :: !float_lits;
-       if !img_mode then img_flts := (v, k) :: !img_flts else install_float k v
+       if k < globals_max then begin
+         next_global := k + 1;
+         float_lits := (v, k) :: !float_lits;
+         if !img_mode then img_flts := (v, k) :: !img_flts else install_float k v
+       end
      end);
     install_floats r
 
@@ -3753,9 +3902,11 @@ let rec install_all l = match l with
   | t :: r ->
     (if lit_slot !literals t < 0 then begin
        let k = !next_global in
-       next_global := k + 1;
-       literals := (t, k) :: !literals;
-       if !img_mode then img_strs := (t, k) :: !img_strs else install_literal k t
+       if k < globals_max then begin         (* else it has no slot, and comp says so *)
+         next_global := k + 1;
+         literals := (t, k) :: !literals;
+         if !img_mode then img_strs := (t, k) :: !img_strs else install_literal k t
+       end
      end);
     install_all r
 
@@ -4541,21 +4692,28 @@ let rfs_get nm =
    layout of tools/mkvmimage.py, which the boot sequencer loads. *)
 (* the eight bytes of an IEEE double, low word first and little-endian, worked out by arithmetic:
    the bits cannot be read from a float here, which is one machine word on the host that runs
-   this and two on the processor.  Zero is eight zero bytes; infinities and NaNs do not come up. *)
+   this and two on the processor.  A literal is never a NaN; one that is too large is an infinity. *)
 let float_bytes (f : float) =
   let b = [| 0; 0; 0; 0; 0; 0; 0; 0 |] in
-  (if not_b (flt_eq f 0.0) then begin
+  (if flt_eq f 0.0 then begin
+     if flt_lt (1.0 /. f) 0.0 then array_set b 7 128
+   end
+   else if flt_eq (f /. 2.0) f then begin
+     array_set b 6 240; array_set b 7 (if flt_lt f 0.0 then 255 else 127)
+   end
+   else begin
      let neg = flt_lt f 0.0 in
      let a = if neg then ~-. f else f in
      let e = ref 0 and m = ref a in
      while flt_le 2.0 !m do m := !m /. 2.0; e := !e + 1 done;
-     while flt_lt !m 1.0 do m := !m *. 2.0; e := !e - 1 done;
-     let frac = (!m -. 1.0) *. 4503599627370496.0 in                  (* the 52 bits of the fraction *)
+     while flt_lt !m 1.0 && !e > 0 - 1022 do m := !m *. 2.0; e := !e - 1 done;
+     let sub = flt_lt !m 1.0 in                                       (* subnormal: no leading 1 *)
+     let frac = (if sub then !m else !m -. 1.0) *. 4503599627370496.0 in   (* the 52 bits of the fraction *)
      let hi20 = int_of_float (frac /. 4294967296.0) in
      let lo = frac -. float_of_int hi20 *. 4294967296.0 in
      let lo_hi = int_of_float (lo /. 65536.0) in
      let lo_lo = int_of_float (lo -. float_of_int lo_hi *. 65536.0) in
-     let biased = !e + 1023 in
+     let biased = if sub then 0 else !e + 1023 in
      array_set b 0 (lo_lo land 255); array_set b 1 (lo_lo lsr 8);
      array_set b 2 (lo_hi land 255); array_set b 3 (lo_hi lsr 8);
      array_set b 4 (hi20 land 255); array_set b 5 ((hi20 lsr 8) land 255);

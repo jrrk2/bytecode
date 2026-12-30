@@ -1,5 +1,5 @@
 /-
-What the instructions MEAN: 120 of the 149 instructions of OCaml 4.14 bytecode (interp.c), on a machine
+What the instructions MEAN: 132 of the 149 instructions of OCaml 4.14 bytecode (interp.c), on a machine
 whose int is 31 bits and whose heap is 2^18 words.  Nothing here mentions the hardware.
 
 `stuck` means OCaml does not define the result, or it is outside what is specified here (for example two
@@ -62,6 +62,10 @@ inductive Op
   | makeblock | makeblock1 | makeblock2 | makeblock3
   | atom0 | atom | pushatom0 | pushatom
   | switch | check_signals
+  | pushtrap | poptrap | raise
+  | getbyte | setbyte                          -- GETBYTESCHAR and GETSTRINGCHAR; SETBYTESCHAR: this machine checks the index
+  | getvect | setvect                          -- GETVECTITEM, SETVECTITEM: this machine checks the index of these too
+  | vectlength | ccall1 | ccall2 | ccall3       -- and the number of the C primitive follows
   deriving DecidableEq, Repr
 
 /-- Opcode numbers, from OCaml 4.14's instruct.h. -/
@@ -92,6 +96,11 @@ def decode (b : BitVec 8) : Option Op :=
   | 73 => some (.setfield (some 0)) | 74 => some (.setfield (some 1)) | 75 => some (.setfield (some 2)) | 76 => some (.setfield (some 3))
   | 77 => some (.setfield none)
   | 84 => some .branch | 85 => some .branchif | 86 => some .branchifnot
+  | 82 => some .getbyte | 148 => some .getbyte | 83 => some .setbyte
+  | 80 => some .getvect | 81 => some .setvect
+  | 79 => some .vectlength | 93 => some .ccall1 | 94 => some .ccall2 | 95 => some .ccall3
+  | 89 => some .pushtrap | 90 => some .poptrap
+  | 91 => some .raise | 146 => some .raise | 147 => some .raise       -- RERAISE, RAISE_NOTRACE: this machine keeps no backtrace
   | 87 => some .switch | 88 => some .boolnot | 92 => some .check_signals
   | 99 => some (.const 0) | 100 => some (.const 1) | 101 => some (.const 2) | 102 => some (.const 3)
   | 103 => some .constint
@@ -114,12 +123,16 @@ def decode (b : BitVec 8) : Option Op :=
 
 abbrev Code := BitVec 24 → BitVec 32
 
+/-- trapsp when no handler is installed: the top of the stack. -/
+def noTrap : BitVec 15 := 32767
+
 /-- The registers and memories of interp.c.  `extra` is extra_args, which this machine keeps in 8 bits. -/
 structure Spec where
   pc : BitVec 24
   accu : Value
   env : Value
   extra : BitVec 8
+  trap : BitVec 15              -- trapsp: the innermost trap frame, or `noTrap`
   sp : BitVec 15
   stack : BitVec 15 → Value
   globals : BitVec 13 → Value
@@ -129,7 +142,7 @@ structure Spec where
 
 inductive Outcome
   | next (s : Spec)
-  | zeroDivide (s : Spec)     -- Division_by_zero is to be raised, from this state
+  | uncaught (s : Spec)       -- an exception, in accu, has been raised, and there is no handler: the machine stops
   | heapFull                  -- the collector must run first
   | stuck                     -- not defined by OCaml, or outside this specification
 
@@ -200,6 +213,29 @@ def sibling (env : Value) (n : BitVec 32) : Option Value :=
 /-- A return frame: code address, environment, extra_args. -/
 def Spec.frame (s : Spec) (ret : BitVec 24) : List Value := [.code ret, s.env, .int (s.extra.setWidth 31)]
 
+/-! C primitives that the machine does itself: arrays and strings. -/
+
+/-- An index outside its array or string: Invalid_argument "index out of bounds", which the machine built coming out of reset and keeps in its last global. -/
+def boundExn : BitVec 13 := 8191
+
+/-- The length in bytes of the string at `a`: OCaml pads the last word, and its last byte says by how much. -/
+def Spec.strlen (s : Spec) (a : BitVec 18) : Option Nat :=
+  match s.heap a with
+  | .hdr n _ => match s.heap (a + n.setWidth 18) with
+    | .raw w => if n ≠ 0 ∧ (w >>> 24).toNat < 4 * n.toNat then some (4 * n.toNat - 1 - (w >>> 24).toNat) else none
+    | _ => none
+  | _ => none
+
+def Cell.isRaw : Cell → Bool
+  | .raw _ => true
+  | _ => false
+
+/-- The word `w` with its byte `k` (0 is the lowest) replaced by `b`. -/
+def putByte (w : BitVec 32) (k : Nat) (b : BitVec 8) : BitVec 32 := (w &&& ~~~(255#32 <<< (8 * k))) ||| (b.setWidth 32 <<< (8 * k))
+
+/-- The fields of a new string of `n` bytes, all zero: the last word is padded, and its last byte says by how much. -/
+def blankCell (n i : Nat) : Cell := if i = n / 4 then .raw (BitVec.ofNat 8 (3 - n % 4) ++ 0#24) else .raw 0
+
 def ofList (l : List Value) (i : Nat) : Value := l.getD i (.int 0)
 
 /-- Call with `n` arguments on the stack: a return frame goes in under them. -/
@@ -223,6 +259,17 @@ def Spec.ret (s : Spec) : Outcome :=
     if x.toNat < 256 then .next { s with pc := p, env := s.stack (s.sp + 1), extra := x.setWidth 8, sp := s.sp + 3 }
     else .stuck
   | _, _ => .stuck
+
+/-- Raise the exception in accu: the stack goes back to the innermost trap frame, which is
+handler, the frame below it, environment, extra_args. -/
+def Spec.raise (s : Spec) : Outcome :=
+  if s.trap = noTrap then .uncaught s
+  else match s.stack s.trap, s.stack (s.trap + 1), s.stack (s.trap + 3) with
+    | .code p, .int t, .int x =>
+      if x.toNat < 256 ∧ t.toNat < 2 ^ 15 then
+        .next { s with pc := p, trap := t.setWidth 15, env := s.stack (s.trap + 2), extra := x.setWidth 8, sp := s.trap + 4 }
+      else .stuck
+    | _, _, _ => .stuck
 
 /-- A new block at `hp`, of `size` fields `f 0`, `f 1`, ...; accu points to it. -/
 def Spec.alloc (s : Spec) (size : Nat) (tag : BitVec 8) (f : Nat → Cell) (k : Spec → Outcome) : Outcome :=
@@ -260,7 +307,7 @@ def exec (code : Code) (s : Spec) : Op → Outcome
     match s.accu, s.stack s.sp with
     | .int x, .int y =>
       if (b = .div ∨ b = .mod) ∧ y = 0 then
-        .zeroDivide { s with pc := s.pc + 1, sp := s.sp + 1 }
+        Spec.raise { s with pc := s.pc + 1, sp := s.sp + 1, accu := s.globals 5 }     -- Division_by_zero
       else match b.eval x y with
         | some r => .next { s with pc := s.pc + 1, accu := .int r, sp := s.sp + 1 }
         | none => .stuck
@@ -272,7 +319,11 @@ def exec (code : Code) (s : Spec) : Op → Outcome
       | .eq => .next { s with pc := s.pc + 1, accu := bool false, sp := s.sp + 1 }
       | .neq => .next { s with pc := s.pc + 1, accu := bool true, sp := s.sp + 1 }
       | _ => .stuck
-    | _, _ => .stuck                                 -- the machine compares boxed floats here
+    | .block a, .block b => match c, s.heap a with   -- the same block?  (The machine compares boxed floats as numbers: not covered.)
+      | .eq, .hdr _ tag => if tag ≠ 253#8 then .next { s with pc := s.pc + 1, accu := bool (a = b), sp := s.sp + 1 } else .stuck
+      | .neq, .hdr _ tag => if tag ≠ 253#8 then .next { s with pc := s.pc + 1, accu := bool (a ≠ b), sp := s.sp + 1 } else .stuck
+      | _, _ => .stuck
+    | _, _ => .stuck
   | .neg => match s.accu with
     | .int x => .next { s with pc := s.pc + 1, accu := .int (-x) }
     | _ => .stuck
@@ -437,6 +488,127 @@ def exec (code : Code) (s : Spec) : Op → Outcome
       | _ => .stuck
     | _ => .stuck
   | .check_signals => .next { s with pc := s.pc + 1 }
+  | .pushtrap =>
+    .next { s with pc := s.pc + 2, sp := s.sp - 4, trap := s.sp - 4,
+                   stack := lay s.stack (s.sp - 4) 4 (ofList [.code (target (s.pc + 1) (code (s.pc + 1))), .int (s.trap.setWidth 31), s.env, .int (s.extra.setWidth 31)]) }
+  | .poptrap => match s.stack (s.sp + 1) with
+    | .int t => if t.toNat < 2 ^ 15 then .next { s with pc := s.pc + 1, trap := t.setWidth 15, sp := s.sp + 4 } else .stuck
+    | _ => .stuck
+  | .raise => Spec.raise { s with pc := s.pc + 1 }
+  | .getbyte => match s.accu, s.stack s.sp with
+    | .block a, .int i => match s.strlen a with
+      | some n =>
+        if i.toNat < n then match s.heap (a + 1 + BitVec.ofNat 18 (i.toNat / 4)) with
+          | .raw w => .next { s with pc := s.pc + 1, sp := s.sp + 1, accu := .int (((w >>> (8 * (i.toNat % 4))).setWidth 8).setWidth 31) }
+          | _ => .stuck
+        else Spec.raise { s with pc := s.pc + 1, sp := s.sp + 1, accu := s.globals boundExn }
+      | none => .stuck
+    | _, _ => .stuck
+  | .setbyte => match s.accu, s.stack s.sp, s.stack (s.sp + 1) with
+    | .block a, .int i, .int c => match s.strlen a with
+      | some n =>
+        if i.toNat < n then match s.heap (a + 1 + BitVec.ofNat 18 (i.toNat / 4)) with
+          | .raw w => .next { s with pc := s.pc + 1, sp := s.sp + 2, accu := .int 0,
+                                     heap := lay s.heap (a + 1 + BitVec.ofNat 18 (i.toNat / 4)) 1 fun _ => .raw (putByte w (i.toNat % 4) (c.setWidth 8)) }
+          | _ => .stuck
+        else Spec.raise { s with pc := s.pc + 1, sp := s.sp + 2, accu := s.globals boundExn }
+      | none => .stuck
+    | _, _, _ => .stuck
+  | .getvect => match s.accu, s.stack s.sp with
+    | .block a, .int i => match s.heap a with
+      | .hdr n _ =>
+        if i.toNat < n.toNat then match s.heap (a + 1 + i.setWidth 18) with
+          | .val v => .next { s with pc := s.pc + 1, sp := s.sp + 1, accu := v }
+          | _ => .stuck
+        else Spec.raise { s with pc := s.pc + 1, sp := s.sp + 1, accu := s.globals boundExn }
+      | _ => .stuck
+    | _, _ => .stuck
+  | .setvect => match s.accu, s.stack s.sp with
+    | .block a, .int i => match s.heap a with
+      | .hdr n _ =>
+        if i.toNat < n.toNat then match s.heap (a + 1 + i.setWidth 18) with
+          | .val _ => .next { s with pc := s.pc + 1, sp := s.sp + 2, accu := .int 0, heap := lay s.heap (a + 1 + i.setWidth 18) 1 fun _ => .val (s.stack (s.sp + 1)) }
+          | _ => .stuck
+        else Spec.raise { s with pc := s.pc + 1, accu := s.globals boundExn }
+      | _ => .stuck
+    | _, _ => .stuck
+  | .vectlength => match s.accu with
+    | .block a => match s.heap a with
+      | .hdr n _ => .next { s with pc := s.pc + 1, accu := .int (n.setWidth 31) }
+      | _ => .stuck
+    | _ => .stuck
+  | .ccall1 =>
+    let p := code (s.pc + 1)
+    if p = 278 ∨ p = 247 then match s.accu with                    -- caml_ml_string_length, caml_ml_bytes_length
+      | .block a => match s.strlen a with
+        | some n => .next { s with pc := s.pc + 2, accu := .int (BitVec.ofNat 31 n) }
+        | none => .stuck
+      | _ => .stuck
+    else if p = 82 then match s.accu with                          -- caml_create_bytes
+      | .int n =>
+        if n.toNat < 262140 then { s with pc := s.pc + 2 }.alloc (n.toNat / 4 + 1) 252 (blankCell n.toNat) fun u => .next u
+        else Spec.raise { s with pc := s.pc + 2, accu := s.globals boundExn }
+      | _ => .stuck
+    else if p = 356 then .next { s with pc := s.pc + 2 }           -- caml_string_of_bytes: the same block
+    else .stuck
+  | .ccall2 =>
+    let p := code (s.pc + 1)
+    let t := { s with pc := s.pc + 2, sp := s.sp + 1 }
+    if p = 13 ∨ p = 12 then match s.accu, s.stack s.sp with        -- caml_array_get, caml_array_get_addr
+      | .block a, .int i => match s.heap a with
+        | .hdr n _ =>
+          if i.toNat < n.toNat then match s.heap (a + 1 + i.setWidth 18) with
+            | .val v => .next { t with accu := v }
+            | _ => .stuck
+          else Spec.raise { t with accu := s.globals boundExn }
+        | _ => .stuck
+      | _, _ => .stuck
+    else if p = 241 then match s.accu with                         -- caml_make_vect
+      | .int n =>
+        if n.toNat < 65536 then t.alloc n.toNat 0 (fun _ => .val (s.stack s.sp)) fun u => .next u
+        else Spec.raise { t with accu := s.globals boundExn }
+      | _ => .stuck
+    else if p = 347 ∨ p = 58 then match s.accu, s.stack s.sp with  -- caml_string_get, caml_bytes_get
+      | .block a, .int i => match s.strlen a with
+        | some n =>
+          if i.toNat < n then match s.heap (a + 1 + BitVec.ofNat 18 (i.toNat / 4)) with
+            | .raw w => .next { t with accu := .int (((w >>> (8 * (i.toNat % 4))).setWidth 8).setWidth 31) }
+            | _ => .stuck
+          else Spec.raise { t with accu := s.globals boundExn }
+        | none => .stuck
+      | _, _ => .stuck
+    else if p = 346 ∨ p = 355 then match s.accu, s.stack s.sp with -- caml_string_equal, caml_string_notequal
+      | .block a, .block b => match s.heap a, s.heap b with
+        | .hdr n _, .hdr m _ =>
+          if n ≠ m then .next { t with accu := bool (p = 355) }
+          else if (List.range n.toNat).all fun i => (s.heap (a + 1 + BitVec.ofNat 18 i)).isRaw ∧ (s.heap (b + 1 + BitVec.ofNat 18 i)).isRaw then
+            .next { t with accu := bool ((p = 355) ^^ (List.range n.toNat).all fun i => s.heap (a + 1 + BitVec.ofNat 18 i) = s.heap (b + 1 + BitVec.ofNat 18 i)) }
+          else .stuck
+        | _, _ => .stuck
+      | _, _ => .stuck
+    else .stuck
+  | .ccall3 =>
+    let p := code (s.pc + 1)
+    if p = 15 ∨ p = 14 then match s.accu, s.stack s.sp with        -- caml_array_set, caml_array_set_addr
+      | .block a, .int i => match s.heap a with
+        | .hdr n _ =>
+          if i.toNat < n.toNat then match s.heap (a + 1 + i.setWidth 18) with
+            | .val _ => .next { s with pc := s.pc + 2, sp := s.sp + 2, accu := .int 0, heap := lay s.heap (a + 1 + i.setWidth 18) 1 fun _ => .val (s.stack (s.sp + 1)) }
+            | _ => .stuck
+          else Spec.raise { s with pc := s.pc + 2, accu := s.globals boundExn }
+        | _ => .stuck
+      | _, _ => .stuck
+    else if p = 68 then match s.accu, s.stack s.sp, s.stack (s.sp + 1) with      -- caml_bytes_set
+      | .block a, .int i, .int c => match s.strlen a with
+        | some n =>
+          if i.toNat < n then match s.heap (a + 1 + BitVec.ofNat 18 (i.toNat / 4)) with
+            | .raw w => .next { s with pc := s.pc + 2, sp := s.sp + 2, accu := .int 0,
+                                       heap := lay s.heap (a + 1 + BitVec.ofNat 18 (i.toNat / 4)) 1 fun _ => .raw (putByte w (i.toNat % 4) (c.setWidth 8)) }
+            | _ => .stuck
+          else Spec.raise { s with pc := s.pc + 2, sp := s.sp + 2, accu := s.globals boundExn }
+        | none => .stuck
+      | _, _, _ => .stuck
+    else .stuck
 where
   /-- A built-in number, or the word after the opcode; and the next instruction's address. -/
   operand (k : Option (BitVec 32)) : BitVec 32 × BitVec 24 :=

@@ -20,25 +20,26 @@ structure Kept (n : Nat) (W : World) (σ : Spec) (W' : World) (τ : Spec) : Prop
   extra : τ.extra = σ.extra
   env : Carry W σ.env W' τ.env
   stack : ∀ i, σ.sp.toNat ≤ i → i < 2 ^ 15 - 1 → Carry W (σ.stack (slot i)) W' (τ.stack (slot i))
+  trap : τ.trap = σ.trap
 
-theorem Kept.refl (W : World) (σ : Spec) : Kept 0 W σ W σ := ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _⟩
+theorem Kept.refl (W : World) (σ : Spec) : Kept 0 W σ W σ := ⟨rfl, rfl, .refl _ _, fun _ _ _ => .refl _ _, rfl⟩
 theorem Kept.trans {m : Nat} (h : Kept n W σ W' τ) (g : Kept m W' τ W'' υ) : Kept (n + m) W σ W'' υ :=
   ⟨by have := h.sp; have := g.sp; omega, g.extra.trans h.extra, h.env.trans g.env,
-    fun i h1 h2 => (h.stack i h1 h2).trans (g.stack i (by have := h.sp; omega) h2)⟩
+    fun i h1 h2 => (h.stack i h1 h2).trans (g.stack i (by have := h.sp; omega) h2), g.trap.trans h.trap⟩
 /-- `n` words taken off again (and the accumulator set). -/
-theorem Kept.pop {m : Nat} (h : Kept (m + n) W σ W' τ) {υ : Spec} (s : υ.sp.toNat = τ.sp.toNat + n) (e : υ.extra = τ.extra) (v : υ.env = τ.env) (st : υ.stack = τ.stack) :
-    Kept m W σ W' υ := ⟨by have := h.sp; omega, e.trans h.extra, by rw [v]; exact h.env, fun i h1 h2 => by rw [st]; exact h.stack i h1 h2⟩
-theorem Kept.same (h : Kept n W σ W' τ) {υ : Spec} (s : υ.sp = τ.sp) (e : υ.extra = τ.extra) (v : υ.env = τ.env) (st : υ.stack = τ.stack) : Kept n W σ W' υ :=
-  h.pop (n := 0) (by rw [s, Nat.add_zero]) e v st
+theorem Kept.pop {m : Nat} (h : Kept (m + n) W σ W' τ) {υ : Spec} (s : υ.sp.toNat = τ.sp.toNat + n) (e : υ.extra = τ.extra) (v : υ.env = τ.env) (st : υ.stack = τ.stack) (t : υ.trap = τ.trap := by rfl) :
+    Kept m W σ W' υ := ⟨by have := h.sp; omega, e.trans h.extra, by rw [v]; exact h.env, fun i h1 h2 => by rw [st]; exact h.stack i h1 h2, t.trans h.trap⟩
+theorem Kept.same (h : Kept n W σ W' τ) {υ : Spec} (s : υ.sp = τ.sp) (e : υ.extra = τ.extra) (v : υ.env = τ.env) (st : υ.stack = τ.stack) (t : υ.trap = τ.trap := by rfl) : Kept n W σ W' υ :=
+  h.pop (n := 0) (by rw [s, Nat.add_zero]) e v st t
 theorem Kept.world (h : Kept n W σ W' τ) (c : ∀ x, Carry W' x W'' x) : Kept n W σ W'' τ :=
-  ⟨h.sp, h.extra, h.env.trans (c _), fun i h1 h2 => (h.stack i h1 h2).trans (c _)⟩
+  ⟨h.sp, h.extra, h.env.trans (c _), fun i h1 h2 => (h.stack i h1 h2).trans (c _), h.trap⟩
 
 theorem push_top : σ.push.stack (slot σ.push.sp.toNat) = σ.accu := by rw [slot_of]; simp [Spec.push]
 theorem push_old (p : 0 < σ.sp.toNat) {i : Nat} (h : σ.sp.toNat ≤ i) (h' : i < 2 ^ 15) : σ.push.stack (slot i) = σ.stack (slot i) := by
   simp only [Spec.push]; rw [if_neg]; intro e
   have := congrArg BitVec.toNat e; rw [slot_nat h', sub_one' p] at this; omega
 theorem Kept.push (p : 0 < σ.sp.toNat) : Kept 1 W σ W σ.push :=
-  ⟨by show (σ.sp - 1).toNat + 1 = _; rw [sub_one' p]; omega, rfl, .refl _ _, fun i h h' => by rw [push_old p h (by omega)]; exact .refl _ _⟩
+  ⟨by show (σ.sp - 1).toNat + 1 = _; rw [sub_one' p]; omega, rfl, .refl _ _, fun i h h' => by rw [push_old p h (by omega)]; exact .refl _ _, rfl⟩
 
 /-! ### Names -/
 
@@ -144,11 +145,39 @@ inductive Enters (W : World) (v : Val) (args : List Val) (q : Nat) (y : Spec) : 
   | waits (c : Fn) (had : List Val) (k : Nat) (caps : List String) (a : BitVec 18) (e : v = c.part had) (en : y.env = .block a) (o : W.obj a = some (.pap c had k caps))
       (pc : y.pc = loc (k - 1)) (sp : y.sp.toNat = q) (ex : y.extra.toNat + 1 = args.length) (s : Slots W y q args)
 
+/-- How a piece of code ends, if it does: with a value, or by raising an exception. -/
+inductive Ans
+  | ret (v : Val)
+  | exn (v : Val)
+
+/-- The next instruction raises exception `v`: the stack goes back to the innermost handler, if there is one (`Spec.raise`).  That is the one there
+was in `σ`, and it finds the stack, from its frame up, as it was then (of what is above `lo`). -/
+def Raised (F : Mem) (W : World) (σ : Spec) (lo : Nat) (v : Val) (μ : Store) (y : Spec) : Prop :=
+  ∃ W' z, Step F y (Spec.raise z) ∧ Room y ∧ VR W' v z.accu ∧ Ok F W' μ z ∧ z.trap = σ.trap ∧ z.sp.toNat ≤ lo ∧
+    ∀ i, lo ≤ i → σ.trap.toNat ≤ i → i < 2 ^ 15 - 1 → Carry W (σ.stack (slot i)) W' (z.stack (slot i))
+theorem Raised.base {lo lo' : Nat} {v : Val} {y : Spec} (h : Raised F W' τ lo v μ y) (t : τ.trap = σ.trap) (l : lo ≤ lo')
+    (s : ∀ i, lo' ≤ i → i < 2 ^ 15 - 1 → Carry W (σ.stack (slot i)) W' (τ.stack (slot i))) : Raised F W σ lo' v μ y := by
+  obtain ⟨W1, z, h1, h2, h3, h4, h5, h6, h7⟩ := h
+  exact ⟨W1, z, h1, h2, h3, h4, h5.trans t, by omega, fun i a b c => (s i a c).trans (h7 i (by omega) (by rw [t]; exact b) c)⟩
+theorem Raised.kept {v : Val} {y : Spec} (h : Raised F W' τ τ.sp.toNat v μ y) (kp : Kept n W σ W' τ) : Raised F W σ σ.sp.toNat v μ y :=
+  h.base kp.trap (by have := kp.sp; omega) kp.stack
+/-- It is raised here and now. -/
+theorem Raised.now {v : Val} {y z : Spec} (kp : Kept n W σ W' τ) (st : Step F y (Spec.raise z)) (rm : Room y) (r : VR W' v z.accu) (O : Ok F W' μ z)
+    (t : z.trap = τ.trap) (sp : z.sp.toNat ≤ σ.sp.toNat) (s : z.stack = τ.stack) : Raised F W σ σ.sp.toNat v μ y :=
+  ⟨W', z, st, rm, r, O, t.trans kp.trap, sp, fun i a _ c => by rw [s]; exact kp.stack i a c⟩
+
 /-- `v` has been returned to whoever called: to the frame just after `bs`, if no arguments are left; else it is entered with them. -/
-def Post (F : Mem) (W0 : World) (σ0 : Spec) (q : Nat) (bs : List Val) (v : Val) (μ : Store) (y : Spec) : Prop :=
+def Post (F : Mem) (W0 : World) (σ0 : Spec) (q : Nat) (bs : List Val) (a : Ans) (μ : Store) (y : Spec) : Prop :=
+  match a with
+  | .exn v => Raised F W0 σ0 (q + bs.length) v μ y
+  | .ret v => if bs = [] then ∃ W' p en x, Ok F W' μ y ∧ VR W' v y.accu ∧ Frame σ0 q p en x ∧ y.pc = p ∧ Carry W0 en W' y.env ∧ y.extra = x.setWidth 8 ∧
+      y.sp.toNat = q + 3 ∧ Below W0 σ0 (q + 3) W' y ∧ y.trap = σ0.trap
+  else NotFn v ∨ ∃ W', Ok F W' μ y ∧ Enters W' v bs q y ∧ Below W0 σ0 (q + bs.length) W' y ∧ y.trap = σ0.trap
+
+theorem Post.ret {bs : List Val} {v : Val} {y : Spec} : Post F W0 σ0 q bs (.ret v) μ y = (
   if bs = [] then ∃ W' p en x, Ok F W' μ y ∧ VR W' v y.accu ∧ Frame σ0 q p en x ∧ y.pc = p ∧ Carry W0 en W' y.env ∧ y.extra = x.setWidth 8 ∧
-      y.sp.toNat = q + 3 ∧ Below W0 σ0 (q + 3) W' y
-  else NotFn v ∨ ∃ W', Ok F W' μ y ∧ Enters W' v bs q y ∧ Below W0 σ0 (q + bs.length) W' y
+      y.sp.toNat = q + 3 ∧ Below W0 σ0 (q + 3) W' y ∧ y.trap = σ0.trap
+  else NotFn v ∨ ∃ W', Ok F W' μ y ∧ Enters W' v bs q y ∧ Below W0 σ0 (q + bs.length) W' y ∧ y.trap = σ0.trap) := rfl
 
 /-- Inside a function's body: `q` is where its frame of locals ends; there are the arguments `bs` left over, and then the return frame. -/
 structure Tail (W0 : World) (σ0 : Spec) (q : Nat) (bs : List Val) (env : List String) (W : World) (σ : Spec) : Prop where
@@ -157,73 +186,99 @@ structure Tail (W0 : World) (σ0 : Spec) (q : Nat) (bs : List Val) (env : List S
   args : Slots W σ q bs
   below : Below W0 σ0 (q + bs.length) W σ
   frame : ∃ p en x, Frame σ0 (q + bs.length) p en x
+  trap : σ.trap = σ0.trap
 theorem Tail.kept {bs : List Val} (h : Tail W0 σ0 q bs env W σ) (g : Kept n W σ W' τ) : Tail W0 σ0 q bs (List.replicate n "" ++ env) W' τ := by
   have h1 := h.sp; have h2 := g.sp
   obtain ⟨p, en, x, fr⟩ := h.frame
-  exact ⟨by simp; omega, by rw [g.extra]; exact h.extra, h.args.kept g (by omega) (by have := fr.room; omega), h.below.trans g (by omega), ⟨p, en, x, fr⟩⟩
+  exact ⟨by simp; omega, by rw [g.extra]; exact h.extra, h.args.kept g (by omega) (by have := fr.room; omega), h.below.trans g (by omega), ⟨p, en, x, fr⟩, g.trap.trans h.trap⟩
 theorem Tail.names {bs : List Val} {env' : List String} (h : Tail W0 σ0 q bs env W σ) (l : env'.length = env.length) : Tail W0 σ0 q bs env' W σ :=
-  ⟨by rw [l]; exact h.sp, h.extra, h.args, h.below, h.frame⟩
+  ⟨by rw [l]; exact h.sp, h.extra, h.args, h.below, h.frame, h.trap⟩
+
+/-- What the body raises, the call raises. -/
+theorem Tail.raised {bs : List Val} {v : Val} {y : Spec} (T : Tail W0 σ0 q bs env W σ) (h : Raised F W σ σ.sp.toNat v μ y) : Post F W0 σ0 q bs (.exn v) μ y :=
+  Raised.base h T.trap (by have := T.sp; omega) T.below
 
 /-! ### How an evaluation may end -/
 
-/-- The machine is about to raise Match_failure, as comp.ml does: it is at a RAISE, with a new block in the accumulator that holds the exception (which the
-bootstrap has put in global 7) and an argument, 0. -/
-def Failed (F : Mem) (y : Spec) : Prop := ∃ c b, y.pc = loc c ∧ F.get c = some (word (91 : Nat)) ∧ y.accu = .block b ∧ y.heap b = .hdr 2 0 ∧
-  y.heap (cellAt b 0) = .val (y.globals 7) ∧ y.heap (cellAt b 1) = .val (.int 0) ∧ Room y
-
 /-- What is left to show, when what is being run means `r`: for a value, that `P` is reached from any state `Q` describes (at step `k` or
 later); and so on.  Nothing is claimed for a program that means nothing. -/
-def Ends (F : Mem) (P : Nat → Spec → Prop) (N : Nat) (Q : Val → Store → Spec → Prop) (k : Nat) : Res → Prop
-  | .val v μ => ∀ j y, k ≤ j → Q v μ y → Must F P j y
-  | .divZero => ∀ j y z, k ≤ j → Step F y (.zeroDivide z) → Room y → Must F P j y
-  | .noMatch => ∀ j y, k ≤ j → Failed F y → Must F P j y
+def Ends (F : Mem) (P : Nat → Spec → Prop) (N : Nat) (Q : Ans → Store → Spec → Prop) (k : Nat) : Res → Prop
+  | .val v μ => ∀ j y, k ≤ j → Q (.ret v) μ y → Must F P j y
+  | .raised v μ => ∀ j y, k ≤ j → Q (.exn v) μ y → Must F P j y
   | .timeout => ∀ j y, k + N ≤ j → Must F P j y
   | .wrong => False
 
-variable {P : Nat → Spec → Prop} {N : Nat} {Q Q' : Val → Store → Spec → Prop} {r : Res}
+/-- The code for the expression has run to its end: the value is in the accumulator.  Or an exception is raised. -/
+def Norm (F : Mem) (n : Nat) (t : St) (W : World) (σ : Spec) (a : Ans) (μ : Store) (y : Spec) : Prop :=
+  match a with
+  | .ret v => ∃ W' τ, At t y τ ∧ VR W' v τ.accu ∧ Kept n W σ W' τ ∧ Ok F W' μ τ
+  | .exn v => Raised F W σ σ.sp.toNat v μ y
+/-- In tail position (`tl`) it may instead have returned from the function already. -/
+def Fin (F : Mem) (tl : Bool) (K : Ans → Store → Spec → Prop) (t : St) (W : World) (σ : Spec) (a : Ans) (μ : Store) (y : Spec) : Prop :=
+  Norm F 0 t W σ a μ y ∨ (tl = true ∧ K a μ y)
+
+/-- An exception that part of an expression raises, the expression raises. -/
+theorem Fin.up {tl tl' : Bool} {K : Ans → Store → Spec → Prop} {s t : St} (kp : Kept n W σ W' τ) (l : tl' = true → tl = true := by first | exact id | nofun) :
+    ∀ v μ y, Fin F tl' K s W' τ (.exn v) μ y → Fin F tl K t W σ (.exn v) μ y
+  | _, _, _, .inl h => .inl (Raised.kept h kp)
+  | _, _, _, .inr h => .inr ⟨l h.1, h.2⟩
+theorem Norm.up {tl : Bool} {K : Ans → Store → Spec → Prop} {m : Nat} {s t : St} (kp : Kept n W σ W' τ) :
+    ∀ v μ y, Norm F m s W' τ (.exn v) μ y → Fin F tl K t W σ (.exn v) μ y := fun _ _ _ h => .inl (Raised.kept h kp)
+
+/-- `Q` allows for the exceptions raised in the course of what began at `σ`. -/
+def Passes (F : Mem) (W : World) (σ : Spec) (Q : Ans → Store → Spec → Prop) : Prop :=
+  ∀ n W' τ, Kept n W σ W' τ → ∀ v μ y, Raised F W' τ τ.sp.toNat v μ y → Q (.exn v) μ y
+theorem Passes.kept {Q : Ans → Store → Spec → Prop} (h : Passes F W σ Q) (kp : Kept n W σ W' τ) : Passes F W' τ Q := fun _ _ _ g => h _ _ _ (kp.trans g)
+theorem Passes.fin {Q : Ans → Store → Spec → Prop} {K : Ans → Store → Spec → Prop} {s : St} (h : Passes F W σ Q) (kp : Kept n W σ W' τ) :
+    ∀ v μ y, Fin F false K s W' τ (.exn v) μ y → Q (.exn v) μ y
+  | _, _, _, .inl g => h _ _ _ kp _ _ _ g
+  | _, _, _, .inr g => nomatch g.1
+theorem Fin.passes {tl : Bool} {K : Ans → Store → Spec → Prop} {t : St} : Passes F W σ (Fin F tl K t W σ) := fun _ _ _ kp _ _ _ h => .inl (Raised.kept h kp)
+theorem Norm.passes {m : Nat} {t : St} : Passes F W σ (Norm F m t W σ) := fun _ _ _ kp _ _ _ h => Raised.kept h kp
+
+/-- Finds what an exception needs to be passed on. -/
+macro "pass" : tactic => `(tactic| first
+  | exact fun _ _ _ h => h
+  | exact Fin.up (.refl _ _)
+  | exact Norm.up (.refl _ _)
+  | exact Fin.up (by assumption)
+  | exact Norm.up (by assumption))
+
+variable {P : Nat → Spec → Prop} {N : Nat} {Q Q' : Ans → Store → Spec → Prop} {r : Res}
 
 theorem Ends.mono {k' N' : Nat} (h : Ends F P N Q k r) (l : k ≤ k') (l' : k + N ≤ k' + N') : Ends F P N' Q k' r := by
   cases r with
   | val v μ => exact fun j y hj hq => h j y (by omega) hq
-  | divZero => exact fun j y z hj hs => h j y z (by omega) hs
-  | noMatch => exact fun j y hj hs => h j y (by omega) hs
+  | raised v μ => exact fun j y hj hq => h j y (by omega) hq
   | timeout => exact fun j y hj => h j y (by omega)
   | wrong => exact h
 theorem Ends.later {k' : Nat} (h : Ends F P N Q k r) (l : k ≤ k') : Ends F P N Q k' r := h.mono l (by omega)
 theorem Ends.bind {f : Val → Store → Res} (h : Ends F P N Q k (r.bind f))
-    (g : ∀ v μ j y, k ≤ j → Q' v μ y → Ends F P N Q j (f v μ) → Must F P j y) : Ends F P N Q' k r := by
+    (g : ∀ v μ j y, k ≤ j → Q' (.ret v) μ y → Ends F P N Q j (f v μ) → Must F P j y) (e : ∀ v μ y, Q' (.exn v) μ y → Q (.exn v) μ y := by pass) : Ends F P N Q' k r := by
   cases r with
   | val v μ => exact fun j y hj hq => g v μ j y hj hq (h.later hj)
-  | divZero => exact h
-  | noMatch => exact h
+  | raised v μ => exact fun j y hj hq => h j y hj (e v μ y hq)
   | timeout => exact h
   | wrong => exact h
-theorem Ends.imp (h : Ends F P N Q k r) (g : ∀ v μ y, Q' v μ y → Q v μ y) : Ends F P N Q' k r := by
+theorem Ends.imp (h : Ends F P N Q k r) (g : ∀ a μ y, Q' a μ y → Q a μ y) : Ends F P N Q' k r := by
   cases r with
-  | val v μ => exact fun j y hj hq => h j y hj (g v μ y hq)
-  | divZero => exact h
-  | noMatch => exact h
+  | val v μ => exact fun j y hj hq => h j y hj (g _ μ y hq)
+  | raised v μ => exact fun j y hj hq => h j y hj (g _ μ y hq)
   | timeout => exact h
   | wrong => exact h
 
-/-- The code for the expression has run to its end: the value is in the accumulator. -/
-def Norm (F : Mem) (n : Nat) (t : St) (W : World) (σ : Spec) (v : Val) (μ : Store) (y : Spec) : Prop :=
-  ∃ W' τ, At t y τ ∧ VR W' v τ.accu ∧ Kept n W σ W' τ ∧ Ok F W' μ τ
-/-- In tail position (`tl`) it may instead have returned from the function already. -/
-def Fin (F : Mem) (tl : Bool) (K : Val → Store → Spec → Prop) (t : St) (W : World) (σ : Spec) (v : Val) (μ : Store) (y : Spec) : Prop :=
-  Norm F 0 t W σ v μ y ∨ (tl = true ∧ K v μ y)
-def TailOk (F : Mem) (tl : Bool) (K : Val → Store → Spec → Prop) (env : List String) (W : World) (σ : Spec) : Prop :=
+def TailOk (F : Mem) (tl : Bool) (K : Ans → Store → Spec → Prop) (env : List String) (W : World) (σ : Spec) : Prop :=
   tl = true → ∃ W0 σ0 q bs, K = Post F W0 σ0 q bs ∧ Tail W0 σ0 q bs env W σ
-theorem TailOk.kept {tl : Bool} {K : Val → Store → Spec → Prop} (h : TailOk F tl K env W σ) (g : Kept n W σ W' τ) :
+theorem TailOk.kept {tl : Bool} {K : Ans → Store → Spec → Prop} (h : TailOk F tl K env W σ) (g : Kept n W σ W' τ) :
     TailOk F tl K (List.replicate n "" ++ env) W' τ := fun t => by obtain ⟨W0, σ0, q, bs, e, h⟩ := h t; exact ⟨W0, σ0, q, bs, e, h.kept g⟩
-theorem TailOk.names {tl : Bool} {K : Val → Store → Spec → Prop} {env' : List String} (h : TailOk F tl K env W σ) (l : env'.length = env.length) :
+theorem TailOk.names {tl : Bool} {K : Ans → Store → Spec → Prop} {env' : List String} (h : TailOk F tl K env W σ) (l : env'.length = env.length) :
     TailOk F tl K env' W σ := fun t => by obtain ⟨W0, σ0, q, bs, e, h⟩ := h t; exact ⟨W0, σ0, q, bs, e, h.names l⟩
-theorem TailOk.no {K : Val → Store → Spec → Prop} : TailOk F false K env W σ := fun h => by cases h
+theorem TailOk.no {K : Ans → Store → Spec → Prop} : TailOk F false K env W σ := fun h => by cases h
 
 /-- Applying functions is right, for calls of what `ap` can do. -/
 def ApOk (F : Mem) (ap : Val → List Val → Store → Res) (M : Nat) : Prop :=
   ∀ (v : Val) (args bs : List Val) (y : Spec) (q : Nat) (W : World) (μ : Store) (W0 : World) (σ0 : Spec) (P : Nat → Spec → Prop) (k : Nat), args ≠ [] →
-    NotFn v ∨ (Enters W v (args ++ bs) q y ∧ Ok F W μ y ∧ Below W0 σ0 (q + args.length + bs.length) W y ∧ ∃ p en x, Frame σ0 (q + args.length + bs.length) p en x) →
+    NotFn v ∨ (Enters W v (args ++ bs) q y ∧ Ok F W μ y ∧ Below W0 σ0 (q + args.length + bs.length) W y ∧ (∃ p en x, Frame σ0 (q + args.length + bs.length) p en x) ∧ y.trap = σ0.trap) →
     Ends F P M (Post F W0 σ0 (q + args.length) bs) k (ap v args μ) → Must F P k y
 
 /-- The operands still to be patched, and the bodies they are for, are right in the final code. -/
@@ -233,7 +288,7 @@ def Items (F : Mem) (Γ : Ctx) (t : St) (a : Nat) : Prop :=
 /-- The code generator is right about `e`. -/
 def Correct (F : Mem) (ap : Val → List Val → Store → Res) (N : Nat) (e : Expr) : Prop :=
   ∀ (Γ : Ctx) (cap : List String) (tl : Bool) (env : List String) (s t : St), comp Γ cap tl env e s = some t → WF s → AgreeH F t s.fz t.fz → Items F Γ t s.fz →
-  ∀ (W : World) (x σ : Spec) (ρ : Locals) (μ : Store) (k : Nat) (P : Nat → Spec → Prop) (K : Val → Store → Spec → Prop),
+  ∀ (W : World) (x σ : Spec) (ρ : Locals) (μ : Store) (k : Nat) (P : Nat → Spec → Prop) (K : Ans → Store → Spec → Prop),
     At s x σ → Ok F W μ σ → EnvOk W σ env cap ρ (Uses e) → TailOk F tl K env W σ →
     Ends F P N (Fin F tl K t W σ) k (evalE ap N Γ e ρ μ) → Must F P k x
 

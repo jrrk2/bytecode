@@ -407,8 +407,8 @@ int main(int argc, char** argv) {
                         case 10: fp_res = as_bits((double)(int32_t)(uint32_t)fp_a); break;
                         default: {               // 11: toward zero, as OCaml's own cast
                             double d = as_double(fp_a);
-                            fp_res = (d >= -2147483648.0 && d <= 2147483647.0)
-                                       ? (uint32_t)(int32_t)d : 0;
+                            // 2147483647.5 is in range: it is the truncated value that has to fit
+                            fp_res = fabs(d) < 2147483648.0 ? (uint32_t)(int32_t)d : 0;
                             break;
                         }
                     }

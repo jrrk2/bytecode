@@ -22,6 +22,18 @@ if ! grep -q 'hm_rd_a\[VALUEW-1\]' "$RTL"; then
   mkdir -p "$W/rtl"; cp "$RTL" "$W/rtl/ocaml4142_vm_rtl.sv"; patch -s -p1 -d "$W/rtl" < gc.patch
   RTL=$W/rtl/ocaml4142_vm_rtl.sv; echo "RTL: a copy with gc.patch"
 fi
+if ! grep -q 'Int_val(accu) > 262139' "$RTL"; then
+  mkdir -p "$W/rtl"; [ "$RTL" = "$W/rtl/ocaml4142_vm_rtl.sv" ] || cp "$RTL" "$W/rtl/ocaml4142_vm_rtl.sv"; patch -s -p1 -d "$W/rtl" < bytes.patch
+  RTL=$W/rtl/ocaml4142_vm_rtl.sv; echo "RTL: a copy with bytes.patch"
+fi
+if ! grep -q 'leaves an index outside' "$RTL"; then
+  mkdir -p "$W/rtl"; [ "$RTL" = "$W/rtl/ocaml4142_vm_rtl.sv" ] || cp "$RTL" "$W/rtl/ocaml4142_vm_rtl.sv"; patch -s -p1 -d "$W/rtl" < bounds.patch
+  RTL=$W/rtl/ocaml4142_vm_rtl.sv; echo "RTL: a copy with bounds.patch"
+fi
+if ! grep -q 'this machine checks both, as caml_array_set' "$RTL"; then
+  mkdir -p "$W/rtl"; [ "$RTL" = "$W/rtl/ocaml4142_vm_rtl.sv" ] || cp "$RTL" "$W/rtl/ocaml4142_vm_rtl.sv"; patch -s -p1 -d "$W/rtl" < vectitem.patch
+  RTL=$W/rtl/ocaml4142_vm_rtl.sv; echo "RTL: a copy with vectitem.patch"
+fi
 verilator --cc --exe --build -j 0 -O3 -Wno-fatal -Wno-lint -Wno-style -Wno-MULTIDRIVEN -Wno-BLKANDNBLK --public-flat-rw \
   -GEXTERNAL_IMAGE=1 -GPROTECT="1'b$PROTECT" +define+SYNTHESIS ${UPSETS:+$UPSETDEFS} -CFLAGS -DPROTECT=$PROTECT -CFLAGS -O2 -CFLAGS -I"$REPO" -I"$REPO" --Mdir "$W/obj" "$RTL" "$HERE/cosim.cpp" > "$W/verilate.log" 2>&1 \
   || { tail -20 "$W/verilate.log"; exit 1; }
@@ -54,8 +66,8 @@ compile() {  # name file.ml
 if [ -n "$OCAMLC" ]; then
   cp "$REPO/tools/bc2image.ml" "$W/"; ( cd "$W"; $OCAMLC -o bc2image bc2image.ml )
   for f in programs/*.ml; do n=$(basename "$f" .ml); compile "$n" "$f"; done
-  run calls; run closures; run data; run empty; run fill OUT_OF_MEMORY
-  small calls 400 calls_s; small closures 300 closures_s; small data 700 data_s; small data 1500 data_m; small empty 900 empty_s
+  run calls; run closures; run data; run empty; run fill OUT_OF_MEMORY; run traps UNCAUGHT; run arrays UNCAUGHT; run bytes UNCAUGHT
+  small calls 400 calls_s; small closures 300 closures_s; small data 700 data_s; small data 1500 data_m; small empty 900 empty_s; small traps 900 traps_s 'UNCAUGHT [1-9][0-9]* collections'; small arrays 400 arrays_s 'UNCAUGHT [1-9][0-9]* collections'; small bytes 400 bytes_s 'UNCAUGHT [1-9][0-9]* collections'
   if [ "${FULL:-0}" = 1 ]; then                    # coq_fact, its printing taken out
     sed -E -e 's/^type chan$/type chan = int/' -e 's/^external open_out .*/let open_out (x : int) : chan = x/' \
       -e 's/^external output_char .*/let output_char (_ : chan) (_ : char) = ()/' -e 's/^external flush .*/let flush (_ : chan) = ()/' \
@@ -72,9 +84,10 @@ for s in $(seq 1 "$SEEDS"); do
   python3 gen.py "$s" 1500 > "$W/int$s/program.hex"; run "int$s"
   python3 genheap.py "$s" 1200 > "$W/heap$s/program.hex"; run "heap$s"
   small "heap$s" $((60 + s * 71)) "heap${s}_s" 'collections|OUT_OF_MEMORY'
+  mkdir -p "$W/trap$s"; python3 gentrap.py "$s" 1500 > "$W/trap$s/program.hex"; run "trap$s" "$([ $((s % 2)) = 1 ] && echo UNCAUGHT || echo OUTSIDE)"
 done
 for op in 113 114; do                     # division by zero: PUSHCONSTINT 0, PUSHCONSTINT 5, DIVINT or MODINT
-  mkdir -p "$W/zero$op"; printf '%08x\n' 108 0 108 5 $op 143 > "$W/zero$op/program.hex"; run "zero$op" ZERO_DIVIDE
+  mkdir -p "$W/zero$op"; printf '%08x\n' 108 0 108 5 $op 143 > "$W/zero$op/program.hex"; run "zero$op" UNCAUGHT
 done
 # each allocating instruction with exactly the room it needs, and with a word less
 edge() {  # name words-needed program...
@@ -86,6 +99,10 @@ edge() {  # name words-needed program...
 }
 edge makeblock1 2  104 63 0
 edge makeblock2 3  104 104 64 0
+edge makevect 4  100 9 102 94 241
+edge makevect0 1  100 9 99 94 241
+edge create 5  103 15 93 82
+edge create0 2  99 93 82
 edge makeblock3 4  104 104 104 65 0
 edge makeblock 6  104 104 104 104 104 62 5 0
 edge atom0 1  58

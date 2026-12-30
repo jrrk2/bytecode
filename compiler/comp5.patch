@@ -1,0 +1,48 @@
+--- a/io/comp.ml	2026-12-29 09:01:06.499555022 +0000
++++ b/io/comp.ml	2026-12-29 09:01:06.501973642 +0000
+@@ -119,7 +119,11 @@
+ let rec put_nat n =
+   if n >= 10 then put_nat (n / 10);
+   putc (char_of_int (48 + n mod 10))
+-let put_int n = if n < 0 then begin putc '-'; put_nat (- n) end else put_nat n
++(* n <= 0, without its sign: -n is no 31-bit integer if n is the least one *)
++let rec put_neg n =
++  if n <= 0 - 10 then put_neg (n / 10);
++  putc (char_of_int (48 - n mod 10))
++let put_int n = if n < 0 then begin putc '-'; put_neg n end else put_nat n
+ 
+ (* The DHCP client's log (dhcp.ml's names), always to the UART. *)
+ let uart_putc c = io_write uart (int_of_char c)
+@@ -763,6 +767,11 @@
+     | t :: rest2 when is_sym t "]" -> Ok (PCon ("::", [q; PCon ("[]", [])]), rest2)
+     | _ -> Err "expected ; or ] in a list pattern"
+ 
++(* LetRecs (_, Var _) is how a definition is written: an expression that ends so must not be taken for one *)
++let no_def body = match body with
++  | Var _ -> Let (false, "_", Int 0, body)
++  | _ -> body
++
+ let rec parse_expr toks = match toks with
+   | t :: rest when is_kw t "let" -> parse_let rest true
+   | t :: rest when is_kw t "if" ->
+@@ -944,7 +953,7 @@
+            | t3 :: rest4 when is_kw t3 "in" ->
+              (match parse_seq rest4 with
+               | Err e -> Err e
+-              | Ok (body, rest5) -> Ok (LetRecs (group, body), rest5))
++              | Ok (body, rest5) -> Ok (LetRecs (group, no_def body), rest5))
+            | _ -> if need_in then Err ("expected in" ^^ found rest3) else Ok (LetRecs (group, Var name), rest3))
+       else
+         (match parse_and_bindings rest2 [] with
+@@ -963,7 +972,10 @@
+     | t :: rest when is_kw t "in" ->
+       (match parse_seq rest with
+        | Err e -> Err e
+-       | Ok (body, rest) -> Ok (Let (recursive, name, bound, body), rest))
++       | Ok (body, rest) ->
++         match body with
++         | Var v when string_equal v name && not recursive -> Ok (bound, rest)      (* let x = e in x is e *)
++         | _ -> Ok (Let (recursive, name, bound, (if recursive then no_def body else body)), rest))
+     | _ -> if need_in then Err ("expected in" ^^ found rest)
+       else Ok (Let (recursive, name, bound, Var name), rest)
+ 

@@ -1,0 +1,34 @@
+--- a/io/comp.ml	2026-12-29 19:45:58.091988443 +0000
++++ b/io/comp.ml	2026-12-29 19:45:58.094248012 +0000
+@@ -1588,8 +1588,13 @@
+            (match parse_tyexp rest2 with
+             | Err e -> Err e
+             | Ok (te, rest3) ->
+-              (* C of a * b takes two arguments, not one pair *)
+-              let l = match te with TETuple parts -> parts | _ -> [te] in
++              (* C of a * b takes two arguments, not one pair; C of (a * b) takes one, a pair: the parenthesis
++                 that opens the type is closed at its very end *)
++              let one = match rest2 with
++                | t2 :: r when is_sym t2 "(" ->
++                  (match skip_ty r 1 with Some r2 -> count_list r2 = count_list rest3 | None -> false)
++                | _ -> false in
++              let l = match te with TETuple parts when not one -> parts | _ -> [te] in
+               more ((c, l) :: acc) rest3)
+          | TId c :: rest2 when is_ctor c -> more ((c, []) :: acc) rest2
+          (* the usual slip: false, true, or any other ordinary name, which
+@@ -1599,7 +1604,14 @@
+          | _ -> Err "expected a constructor name"
+        and more acc toks = match toks with
+          | t :: rest2 when is_sym t "|" -> arms rest2 acc
+-         | _ -> Ok (name, ps, rev_acc acc [], [], toks) in
++         | _ ->
++           (* the tag of a block is a byte, and those from 246 up are the machine's: closures, strings, ... *)
++           let rec blocks l = match l with
++             | [] -> 0
++             | (_, []) :: r -> blocks r
++             | _ :: r -> 1 + blocks r in
++           if blocks acc > 246 then Err ("too many constructors with arguments in type " ^^ name ^^ ": at most 246")
++           else Ok (name, ps, rev_acc acc [], [], toks) in
+        arms rest [])
+   | _ -> Err "expected a type name"
+ 

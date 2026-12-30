@@ -24,7 +24,7 @@ theorem top_after {W1 W2 : World} {τ υ : Spec} (p : 0 < τ.sp.toNat) (kq : Kep
 /-- Two operands and an operator, whichever is first. -/
 theorem two_ok {e1 e2 : Expr} (h1 : Correct F ap N e1) (h2 : Correct F ap N e2) (o : Op2) {Γ : Ctx} {cap env : List String} {s t : St}
     (h : ((comp Γ cap false env e1 s).bind fun s => (comp Γ cap false ("" :: env) e2 (s.emit 9)).bind fun s => some (s.emit (opcode o))) = some t)
-    (w : WF s) (ag : AgreeH F t s.fz t.fz) (it : Items F Γ t s.fz) {W : World} {x σ : Spec} {ρ : Locals} {μ : Store} {k : Nat} {tl : Bool} {K : Val → Store → Spec → Prop}
+    (w : WF s) (ag : AgreeH F t s.fz t.fz) (it : Items F Γ t s.fz) {W : World} {x σ : Spec} {ρ : Locals} {μ : Store} {k : Nat} {tl : Bool} {K : Ans → Store → Spec → Prop}
     (hx : At s x σ) (O : Ok F W μ σ) (E1 : EnvOk W σ env cap ρ (Uses e1)) (E2 : EnvOk W σ env cap ρ (Uses e2))
     (D : Ends F P N (Fin F tl K t W σ) k ((evalE ap N Γ e1 ρ μ).bind fun v μ => (evalE ap N Γ e2 ρ μ).bind fun u μ => binop o u v μ)) : Must F P k x := by
   simp only [Option.bind_eq_some_iff] at h
@@ -45,7 +45,7 @@ theorem two_ok {e1 e2 : Expr} (h1 : Correct F ap N e1) (h2 : Correct F ap N e2) 
   have kp := Kept.push (W := W1) p
   have hl := E2.len
   refine h2 Γ cap false ("" :: env) (s1.emit 9) s2 c2 X.wf ((a1.right X.le).left A.1.ext) ((i1.right X.le).left A.1.ext) W1 y2 τ.push ρ μ j2 P K hy2 (O1.push p)
-    ((E2.kept k1).kept kp) .no ((D.later hj2).bind fun u μ j3 y3 hj3 hy3 D => ?_)
+    ((E2.kept k1).kept kp) .no ((D.later hj2).bind (fun u μ j3 y3 hj3 hy3 D => ?_) (Fin.up (k1.trans kp)))
   rcases hy3 with ⟨W2, υ, hy3, r2, k2, O2⟩ | ⟨hh, _⟩
   case inr => cases hh
   refine Must.adds A.1 x2.wf (by simp) ((a1.right X.le).right x2.le) hy3 fun j4 hj4 rm4 ax => ?_
@@ -58,20 +58,26 @@ theorem two_ok {e1 e2 : Expr} (h1 : Correct F ap N e1) (h2 : Correct F ap N e2) 
     · unfold Room at *; show 256 ≤ (υ.sp + 1).toNat; rw [add_one (by have := k1.sp; omega)]; omega
     · exact (k1.trans (kp.trans k2)).pop (m := 0) (n := 1) (add_one (by have := k1.sp; omega)) rfl rfl rfl
     · rw [add_one (by have := k1.sp; omega)]; omega
-  | divZero => rw [hb] at B D; obtain ⟨z', st⟩ := B; exact D _ _ z' hj4 st rm4
+  | raised v μ' =>
+    rw [hb] at B D; obtain ⟨rfl, rfl, st⟩ := B
+    refine D _ _ hj4 (.inl (Raised.now (k1.trans (kp.trans k2)) st rm4 (O2.exns 5 (by omega)) (O2.regs rfl rfl rfl rfl (O2.glob (i := 5) (by omega)) O2.env fun i h1 h2 => O2.stk (Nat.le_trans ?_ h1) h2) rfl ?_ rfl)) <;>
+    · show _ ≤ _
+      have := add_one (a := υ.sp) (by have := k1.sp; omega)
+      have e : ({ υ.at s2.cp with pc := (υ.at s2.cp).pc + 1, sp := (υ.at s2.cp).sp + 1, accu := (υ.at s2.cp).globals 5 } : Spec).sp = υ.sp + 1 := rfl
+      first | (rw [e]; have := k1.sp; omega) | omega
   | timeout => rw [hb] at B; exact B.elim
-  | noMatch => rw [hb] at B; exact B.elim
   | wrong => rw [hb] at D; exact D.elim
 
 /-! ### Loops -/
 
 /-- `while`: from its top, `j` turns. -/
-theorem while_loop {fc fb : Store → Res} {s2 s4 : St} {top exit_ : Nat} {W : World} {base : Spec} {Q : Val → Store → Spec → Prop} (w2 : WF s2) (w4 : WF s4)
+theorem while_loop {fc fb : Store → Res} {s2 s4 : St} {top exit_ : Nat} {W : World} {base : Spec} {Q : Ans → Store → Spec → Prop} (w2 : WF s2) (w4 : WF s4)
     (hc : ∀ W' σ μ k P, Room σ → Kept 0 W base W' σ → Ok F W' μ σ → Ends F P N (Norm F 0 s2 W' σ) k (fc μ) → Must F P k (σ.at top))
     (hb : ∀ W' σ μ k P, Room σ → Kept 0 W base W' σ → Ok F W' μ σ → Ends F P N (Norm F 0 s4 W' σ) k (fb μ) → Must F P k (σ.at (s2.cp + 2)))
     (a2 : Agree F s2 s2.fz s2.cp) (a4 : Agree F s4 s4.fz s4.cp)
     (b1 : F.get s2.cp = some (word (86 : Nat))) (o1 : F.get (s2.cp + 1) = some (word ((exit_ : Int) - (s2.cp + 1 : Nat))))
     (b2 : F.get s4.cp = some (word (84 : Nat))) (o2 : F.get (s4.cp + 1) = some (word ((top : Int) - (s4.cp + 1 : Nat))))
+    (ex : ∀ n W' τ, Kept n W base W' τ → ∀ v μ y, Raised F W' τ τ.sp.toNat v μ y → Q (.exn v) μ y)
     (fin : ∀ W' σ μ k P, Room σ → Kept 0 W base W' σ → Ok F W' μ σ → Ends F P 0 Q k (.val (.int 0) μ) → Must F P k (σ.at exit_)) :
     ∀ j, j ≤ N → ∀ W' σ μ k P, Room σ → Kept 0 W base W' σ → Ok F W' μ σ → Ends F P j Q k (loop fc fb j μ) → Must F P k (σ.at top) := by
   intro j
@@ -79,7 +85,7 @@ theorem while_loop {fc fb : Store → Res} {s2 s4 : St} {top exit_ : Nat} {W : W
   | zero => intro _ W' σ μ k P _ _ _ D; exact D k _ (Nat.le_refl _)
   | succ j ih =>
     intro hj W' σ μ k P rm kp O D
-    refine hc W' σ μ k P rm kp O (((D.bind (Q' := Norm F 0 s2 W' σ) fun v μ i y hi hy D => ?_)).mono (Nat.le_refl _) (by omega))
+    refine hc W' σ μ k P rm kp O (((D.bind (Q' := Norm F 0 s2 W' σ) (fun v μ i y hi hy D => ?_) (ex _ _ _ kp))).mono (Nat.le_refl _) (by omega))
     obtain ⟨W1, τ, hy, rv, kq, O1⟩ := hy
     refine Must.settle w2 hy a2 fun i2 hi2 rm2 => ?_
     have kq' := kp.trans kq
@@ -89,13 +95,17 @@ theorem while_loop {fc fb : Store → Res} {s2 s4 : St} {top exit_ : Nat} {W : W
     | clo _ _ _ _ _ => exact D.elim
     | pap _ _ _ _ _ _ => exact D.elim
     | block _ _ => exact D.elim
+    | exn _ => exact D.elim
+    | str _ => exact D.elim
+    | arr _ _ => exact D.elim
+    | bytes _ _ => exact D.elim
     | bool b =>
       refine .step (ifnot_step b1 o1 b rv) ?_
       cases b with
       | false => exact fin W1 τ μ _ P rm2 kq' O1 (fun j y hj hq => D j y (by omega) hq)
       | true =>
         have D' : Ends F P j Q (i2 + 1) ((fb μ).bind fun _ μ => loop fc fb j μ) := D.mono (by omega) (by omega)
-        refine hb W1 τ μ _ P rm2 kq' O1 ((D'.bind (Q' := Norm F 0 s4 W1 τ) fun _ μ i3 y3 hi3 hy3 D => ?_).mono (Nat.le_refl _) (by omega))
+        refine hb W1 τ μ _ P rm2 kq' O1 ((D'.bind (Q' := Norm F 0 s4 W1 τ) (fun _ μ i3 y3 hi3 hy3 D => ?_) (ex _ _ _ kq')).mono (Nat.le_refl _) (by omega))
         obtain ⟨W2, υ, hy3, _, kr, O2⟩ := hy3
         refine Must.settle w4 hy3 a4 fun i4 hi4 rm4 => .step (branch_step b2 o2) ?_
         exact ih (by omega) W2 υ μ _ P rm4 (kq'.trans kr) O2 (D.later (by omega))
@@ -151,7 +161,7 @@ theorem test_ok {s t : St} (w : WF s) (c : Cmp) {o : Nat} (ho : o = opcode (.cmp
   have := g j4 { ({ σ with accu := .int h } : Spec).push with accu := .int z, sp := σ.sp - 1 + 1 } (by omega) rz
     ⟨by show (σ.sp - 1 + 1).toNat + 0 = _; rw [back]; rfl, rfl, .refl _ _, fun i h1 h2 => by
       have := push_old (σ := { σ with accu := .int h }) p h1 (by omega)
-      show Carry _ _ _ (({ σ with accu := .int h } : Spec).push.stack (slot i)); rw [this]; exact .refl _ _⟩
+      show Carry _ _ _ (({ σ with accu := .int h } : Spec).push.stack (slot i)); rw [this]; exact .refl _ _, rfl⟩
     (Op.up (G.int z) (by rw [hsp]; show _ ≤ (σ.sp - 1 + 1).toNat; rw [back]; omega))
   rw [show (s.test (opcode (.cmp c))).cp = _ from A.1.cp] at this; exact this
 
@@ -194,7 +204,7 @@ theorem bump_ok {s t : St} (w : WF s) (d : Int) (e : Ext (s.bump d) t) (ag : Agr
         have : a - (σ.sp + 1) = 0 := BitVec.eq_of_toNat_eq (by simpa using h0)
         exact q (by have := congrArg (· + (σ.sp + 1)) this; simpa [BitVec.sub_add_cancel] using this)
     rw [← this]; rfl
-  refine .step st2 (g j3 _ (by omega) rm ⟨⟨hb, v.kept.extra, v.kept.env, fun a h1 h2 => ?_⟩, ?_, ?_⟩ ?_)
+  refine .step st2 (g j3 _ (by omega) rm ⟨⟨hb, v.kept.extra, v.kept.env, fun a h1 h2 => ?_, v.kept.trap⟩, ?_, ?_⟩ ?_)
   · show Carry _ _ _ (if slot a = slot (σ.sp.toNat + 1) then _ else _)
     rw [if_neg (fun e => by have := congrArg BitVec.toNat e; rw [slot_nat (by omega), slot_nat (by omega)] at this; omega)]
     exact v.kept.stack a h1 h2
@@ -218,13 +228,14 @@ theorem step_down {i h : BitVec 31} {k : Nat} (e : i.toInt - h.toInt = (k + 1 : 
   exact Int.bmod_eq_of_le (by omega) (by omega)
 
 /-- `for`: from the start of the body, with `k` more values to come. -/
-theorem for_loop {fb : BitVec 31 → Store → Res} {s4 t : St} {top exit_ : Nat} {up : Bool} {W : World} {base : Spec} {h : BitVec 31} {Q : Val → Store → Spec → Prop}
+theorem for_loop {fb : BitVec 31 → Store → Res} {s4 t : St} {top exit_ : Nat} {up : Bool} {W : World} {base : Spec} {h : BitVec 31} {Q : Ans → Store → Spec → Prop}
     (l : base.sp.toNat ≤ 2 ^ 15 - 1) (w4 : WF s4)
     (hb : ∀ i W' σ μ k P, Room σ → Inv W base W' σ i h → Ok F W' μ σ → Ends F P N (Norm F 0 s4 W' σ) k (fb i μ) → Must F P k (σ.at top))
     (test : ∀ i W' σ μ k P x, At s4 x σ → Inv W base W' σ i h → Ok F W' μ σ →
       (∀ j τ, k ≤ j → Inv W base W' τ i h → Ok F W' μ τ → Room τ → Must F P j (τ.at (if (Cmp.neq).eval i h then (s4.test 122).cp + 2 else exit_))) → Must F P k x)
     (bump : ∀ i W' σ μ k P, Room σ → Inv W base W' σ i h → Ok F W' μ σ →
       (∀ j τ, k ≤ j → Inv W base W' τ (i + (word (if up then 1 else -1)).setWidth 31) h → Ok F W' μ τ → Room τ → Must F P j (τ.at top)) → Must F P k (σ.at ((s4.test 122).cp + 2)))
+    (ex : ∀ n W' τ, Kept n W base W' τ → ∀ v μ y, Raised F W' τ τ.sp.toNat v μ y → Q (.exn v) μ y)
     (fin : ∀ i W' σ μ k P, Room σ → Inv W base W' σ i h → Ok F W' μ σ → Ends F P N Q k (.val (.int 0) μ) → Must F P k (σ.at exit_)) :
     ∀ n i W' σ μ k P, (if up then h.toInt - i.toInt else i.toInt - h.toInt) = (n : Nat) → Room σ → Inv W base W' σ i h → Ok F W' μ σ →
       Ends F P N Q k (turns fb up n i μ) → Must F P k (σ.at top) := by
@@ -232,7 +243,7 @@ theorem for_loop {fb : BitVec 31 → Store → Res} {s4 t : St} {top exit_ : Nat
   induction n with
   | zero =>
     intro i W' σ μ k P hk rm v O D
-    refine hb i W' σ μ k P rm v O (D.bind fun _ μ j y hj hy D => ?_)
+    refine hb i W' σ μ k P rm v O (D.bind (fun _ μ j y hj hy D => ?_) (ex _ _ _ v.kept))
     obtain ⟨W1, τ, hy, _, kq, O1⟩ := hy
     refine test i W1 τ μ _ P y hy (v.on kq l) O1 fun j2 υ hj2 v2 O2 rm2 => ?_
     have ih : i = h := by apply toInt_inj.mp; cases up <;> simp at hk <;> omega
@@ -240,7 +251,7 @@ theorem for_loop {fb : BitVec 31 → Store → Res} {s4 t : St} {top exit_ : Nat
     exact fin i W1 υ μ _ P rm2 v2 O2 (D.later (by omega))
   | succ n ih =>
     intro i W' σ μ k P hk rm v O D
-    refine hb i W' σ μ k P rm v O (D.bind fun _ μ j y hj hy D => ?_)
+    refine hb i W' σ μ k P rm v O (D.bind (fun _ μ j y hj hy D => ?_) (ex _ _ _ v.kept))
     obtain ⟨W1, τ, hy, _, kq, O1⟩ := hy
     refine test i W1 τ μ _ P y hy (v.on kq l) O1 fun j2 υ hj2 v2 O2 rm2 => ?_
     have ne : i ≠ h := by rintro rfl; cases up <;> simp at hk <;> omega

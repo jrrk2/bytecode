@@ -56,6 +56,14 @@ theorem free_mem : ∀ (e : Expr) (bound acc : List String) (x : String), x ∈ 
   | .record fs, bound, acc, x => by simp only [freeIn, Uses, freeFields_mem fs]
   | .update a fs, bound, acc, x => by simp only [freeIn, Uses, freeFields_mem fs, free_mem a]; grind
   | .match a arms, bound, acc, x => by simp only [freeIn, Uses, freeArms_mem arms, free_mem a]; grind
+  | .exn _, bound, acc, x => by simp [freeIn, Uses]
+  | .raise a, bound, acc, x => by simp only [freeIn, Uses, free_mem a]
+  | .exnIs _ a, bound, acc, x => by simp only [freeIn, Uses, free_mem a]
+  | .exnArg a, bound, acc, x => by simp only [freeIn, Uses, free_mem a]
+  | .str _, bound, acc, x => by simp [freeIn, Uses]
+  | .arr es, bound, acc, x => by simp only [freeIn, Uses, freeArgs_mem es]
+  | .prim _ es, bound, acc, x => by simp only [freeIn, Uses, freeArgs_mem es]
+  | .tryw a y h, bound, acc, x => by simp only [freeIn, Uses, free_mem h, free_mem a, List.mem_cons]; grind
 theorem freeArgs_mem : ∀ (l : List Expr) (bound acc : List String) (x : String), x ∈ freeArgs l bound acc ↔ x ∈ acc ∨ (UsesArgs l x ∧ x ∉ bound)
   | [], bound, acc, x => by simp [freeArgs, UsesArgs]
   | a :: r, bound, acc, x => by simp only [freeArgs, UsesArgs, freeArgs_mem r, free_mem a]; grind
@@ -91,6 +99,14 @@ theorem uses_ne : ∀ (e : Expr), e.ok → ¬ Uses e ""
   | .record fs, h => usesFields_ne fs h
   | .update a fs, h => by have := uses_ne a h.1; have := usesFields_ne fs h.2; simp only [Uses]; grind
   | .match a arms, h => by have := uses_ne a h.1; have := usesArms_ne arms h.2; simp only [Uses]; grind
+  | .exn _, _ => id
+  | .raise a, h => uses_ne a h
+  | .exnIs _ a, h => uses_ne a h
+  | .exnArg a, h => uses_ne a h
+  | .str _, _ => id
+  | .arr es, h => usesArgs_ne es h.1
+  | .prim _ es, h => usesArgs_ne es h
+  | .tryw a _ b, h => by have := uses_ne a h.1; have := uses_ne b h.2.1; simp only [Uses]; grind
 theorem usesArgs_ne : ∀ (l : List Expr), okArgs l → ¬ UsesArgs l ""
   | [], _ => id
   | a :: r, h => by have := uses_ne a h.1; have := usesArgs_ne r h.2; simp only [UsesArgs]; grind
@@ -176,7 +192,7 @@ theorem pushVars_ok {Γ : Ctx} {cap : List String} {S : String → Prop} {ρ : L
     have p : 0 < σ.sp.toNat := by have rm : 256 ≤ σ.sp.toNat := rm; omega
     have hlen := E.len
     have kp : Kept 1 W σ W ({ σ with accu := a } : Spec).push := by
-      have := Kept.push (W := W) (σ := { σ with accu := a }) p; exact ⟨this.sp, this.extra, this.env, this.stack⟩
+      have := Kept.push (W := W) (σ := { σ with accu := a }) p; exact ⟨this.sp, this.extra, this.env, this.stack, this.trap⟩
     refine ih h2 x2.wf ((ag.right x1.1.le).right x2.le) hy2 (O1.push p) (E.kept kp) (fun z' h => ?_) fun j3 y3 τ hj3 hy3 O3 kq hv => ?_
     · obtain ⟨a1, a2⟩ := hl z' (List.mem_cons_of_mem _ h)
       exact ⟨a1, a2.imp (fun h => by simp [h]) id⟩
@@ -248,14 +264,14 @@ theorem closure_ok' {c0 : Nat} {c : Fn} {caps : List String} {tie : Option Nat} 
       · show G F W σ (σ.item i)
         unfold Spec.item; split
         · exact O.accu
-        · rw [← slot_sp]; exact O.stk (by omega) (by omega)) ⟨fun l h => (by cases h), fun _ _ h => (by cases h)⟩
+        · rw [← slot_sp]; exact O.stk (by omega) (by omega)) ⟨fun l _ h => (by cases h), fun _ _ h => (by cases h), id⟩
     ⟨rfl, cell 0 (by omega), M.ps, M.ok, M.code, M.uses, M.ne, fun j x hx => ⟨_, cell _ (by have := (List.getElem?_eq_some_iff.mp hx).1; omega), fun hr => by
       obtain ⟨v, l1, l2⟩ := M.vals j x hx hr
       refine ⟨v, l1, ?_⟩
       rw [show 2 + j = j + 2 by omega]; exact l2.carry (carry_add O _)⟩⟩
   have hs : (σ.sp + BitVec.ofNat 15 (caps.length - 1)).toNat = σ.sp.toNat + (caps.length - 1) := add_nat hl
   exact ⟨_, run, g (k + 1) (W.add σ.hp (.clo c q caps tie)) σ.hp { allocd σ (2 + caps.length) closureTag (cloVal σ q) with sp := σ.sp + BitVec.ofNat 15 (caps.length - 1) }
-    (by omega) rfl (by simp [World.add]) (O'.up O'.accu (by show σ.sp.toNat ≤ _; omega)) ⟨rfl, rfl, carry_add O _, fun i _ _ => carry_add O _⟩⟩
+    (by omega) rfl (by simp [World.add]) (O'.up O'.accu (by show σ.sp.toNat ≤ _; omega)) ⟨rfl, rfl, carry_add O _, fun i _ _ => carry_add O _, rfl⟩⟩
 
 theorem closure_ok {c0 : Nat} {c : Fn} {caps : List String} {tie : Option Nat} (h1 : F.get c0 = some (word (43 : Nat))) (h2 : F.get (c0 + 1) = some (word caps.length))
     (h3 : F.get (c0 + 2) = some (word ((q : Int) - (c0 + 2 : Nat)))) (M : Making F W σ c q caps tie) (O : Ok F W μ σ) (hl : σ.sp.toNat + (caps.length - 1) < 2 ^ 15)
@@ -277,12 +293,12 @@ theorem closure_ok {c0 : Nat} {c : Fn} {caps : List String} {tie : Option Nat} (
       · rw [if_pos c] at l2 ⊢; exact l2.carry ca
       · rw [if_neg c] at l2 ⊢; rw [hs', ← slot_sp]; rw [← slot_sp] at l2
         exact l2.carry (kp.stack _ (by show σ.sp.toNat ≤ _; omega) (by omega))
-    · refine g j W'' a τ hj e1 e2 e3 ⟨?_, e4.extra.trans kp.extra, kp.env.trans e4.env, fun i i1 i2 => (kp.stack i ?_ i2).trans (e4.stack i ?_ i2)⟩
+    · refine g j W'' a τ hj e1 e2 e3 ⟨?_, e4.extra.trans kp.extra, kp.env.trans e4.env, fun i i1 i2 => (kp.stack i ?_ i2).trans (e4.stack i ?_ i2), e4.trap.trans kp.trap⟩
       · have := e4.sp; rw [← hs']; exact this
       · have i1 : (σ.sp + BitVec.ofNat 15 (caps.length - 1)).toNat ≤ i := i1; show σ.sp.toNat ≤ i; omega
       · show (σ'.sp + BitVec.ofNat 15 (caps.length - 1)).toNat ≤ i; rw [hs']; exact i1
   · obtain ⟨u, st, m⟩ := closure_ok' (σ := σ.at c0) (P := P) (k := k) h1 h2 h3 ⟨M.ps, M.ok, M.code, M.uses, M.ne, M.len, M.vals⟩ (O.at c0) rfl hl (fun h => by rw [run.2, if_neg full] at h; cases h)
-      fun j W' a τ h1 h2 h3 h4 h5 => g j W' a τ h1 h2 h3 h4 ⟨h5.sp, h5.extra, h5.env, h5.stack⟩
+      fun j W' a τ h1 h2 h3 h4 h5 => g j W' a τ h1 h2 h3 h4 ⟨h5.sp, h5.extra, h5.env, h5.stack, h5.trap⟩
     exact .step st m
 
 /-- A function's closure is made. -/
@@ -359,7 +375,7 @@ theorem compFn_ok {Γ : Ctx} {cap env ps : List String} {b : Expr} {caps : List 
     have kp' := kp; simp only [List.length_reverse] at kp'
     have wf0 := want f (List.mem_cons_self ..)
     refine name_ok h2 x1.1.wf ((ag.right x1.1.le).left x3) hy O1 (E.kept kp) wf0.1 (wf0.2.imp (fun h => by simp [h]) id) fun j2 y2 a hj2 hy2 ha O2 => ?_
-    refine fin j2 y2 _ (by omega) hy2 O2 ⟨kp'.sp, kp'.extra, kp'.env, kp'.stack⟩ fun i z hz => ?_
+    refine fin j2 y2 _ (by omega) hy2 O2 ⟨kp'.sp, kp'.extra, kp'.env, kp'.stack, kp'.trap⟩ fun i z hz => ?_
     cases i with
     | zero => cases hz; exact ha
     | succ i =>

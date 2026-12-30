@@ -169,6 +169,40 @@ theorem alloc_full {t : Spec} {n : Nat} {tag : BitVec 8} {g : Nat → Cell} {k :
     · exact ⟨by omega, by omega⟩
     · exact absurd h (hk _)
 
+/-- C_CALL2 allocates only for caml_make_vect. -/
+theorem vect_full {s : Spec} (h : exec code s .ccall2 = .heapFull) : ∃ n, s.accu = .int n ∧ code (s.pc + 1) = 241 ∧ n.toNat < 65536 ∧ s.limit.toNat < s.hp.toNat + (n.toNat + 1) := by
+  have rs : ∀ t : Spec, Spec.raise t ≠ .heapFull := fun t h => by unfold Spec.raise at h; repeat' (first | cases h; done | split at h)
+  simp only [exec] at h
+  split at h
+  · repeat' (first | (cases h; done) | exact absurd h (rs _) | split at h)
+  · split at h
+    · rename_i hp
+      split at h
+      · rename_i n ha
+        split at h
+        · rename_i hn
+          exact ⟨n, ha, hp, hn, (alloc_full (fun u => by intro h; cases h) h).2⟩
+        · exact absurd h (rs _)
+      · cases h
+    · repeat' (first | (cases h; done) | exact absurd h (rs _) | split at h)
+
+/-- C_CALL1 allocates only for caml_create_bytes. -/
+theorem bytes_full {s : Spec} (h : exec code s .ccall1 = .heapFull) : ∃ n, s.accu = .int n ∧ code (s.pc + 1) = 82 ∧ n.toNat < 262140 ∧ s.limit.toNat < s.hp.toNat + (n.toNat / 4 + 2) := by
+  have rs : ∀ t : Spec, Spec.raise t ≠ .heapFull := fun t h => by unfold Spec.raise at h; repeat' (first | cases h; done | split at h)
+  simp only [exec] at h
+  split at h
+  · repeat' (first | (cases h; done) | split at h)
+  · split at h
+    · rename_i hp
+      split at h
+      · rename_i n ha
+        split at h
+        · rename_i hn
+          exact ⟨n, ha, hp, hn, (alloc_full (fun u => by intro h; cases h) h).2⟩
+        · exact absurd h (rs _)
+      · cases h
+    · split at h <;> cases h
+
 /-- Then the hardware's `alloc_need` is more than there is room for. -/
 theorem full_need (s : Spec) (op : Op) (j : Rtl) (h : exec code s op = .heapFull) :
     (alloc_need (atExec code s op j)).toNat ≠ 0 ∧ (alloc_need (atExec code s op j)).toNat < 2 ^ 31 ∧
@@ -183,7 +217,16 @@ theorem full_need (s : Spec) (op : Op) (j : Rtl) (h : exec code s op = .heapFull
     unfold Spec.atom at h; split at h
     · cases h
     · exact (alloc_full (fun u => by intro h; cases h) h).2
+  have rs : ∀ t : Spec, Spec.raise t ≠ .heapFull := fun t h => by unfold Spec.raise at h; repeat' (first | cases h; done | split at h)
   cases op
+  case raise => exact absurd h (rs _)
+  case bin b =>
+    simp only [exec] at h
+    split at h
+    · split at h
+      · exact absurd h (rs _)
+      · split at h <;> cases h
+    · cases h
   case makeblock1 => have := mk _ _ _ h; exact ⟨(by decide : (2#32).toNat ≠ 0), (by decide : (2#32).toNat < 2 ^ 31), this.2⟩
   case makeblock2 => have := mk _ _ _ h; exact ⟨(by decide : (3#32).toNat ≠ 0), (by decide : (3#32).toNat < 2 ^ 31), this.2⟩
   case makeblock3 => have := mk _ _ _ h; exact ⟨(by decide : (4#32).toNat ≠ 0), (by decide : (4#32).toNat < 2 ^ 31), this.2⟩
@@ -240,10 +283,21 @@ theorem full_need (s : Spec) (op : Op) (j : Rtl) (h : exec code s op = .heapFull
     simp only [exec] at h; split at h
     · exact absurd h (ret_full _)
     · exact absurd h (enter_full _)
+  case ccall2 =>
+    obtain ⟨n, ha, hp, hn, hr⟩ := vect_full h
+    have hv : (n.signExtend 32).toNat = n.toNat := by
+      rw [BitVec.toNat_signExtend, if_neg (by rw [BitVec.msb_eq_decide]; simp; omega)]; simp only [BitVec.toNat_setWidth]; omega
+    have e : (alloc_need (atExec code s .ccall2 j)).toNat = n.toNat + 1 := by
+      show (if code (s.pc + 1) = 241 then if 65535#32 < Int_val (enc s.accu) then (0 : BitVec 32) else Int_val (enc s.accu) + 1 else 0).toNat = _
+      rw [if_pos hp, ha, Int_val_enc, if_neg (by rw [BitVec.lt_def, hv]; simp; omega), BitVec.toNat_add, hv]; show (n.toNat + 1) % 2 ^ 32 = _; omega
+    rw [e]; exact ⟨by omega, by omega, hr⟩
+  case ccall1 =>
+    obtain ⟨n, ha, hp, hn, hr⟩ := bytes_full h
+    rw [create_need hp ha hn]; exact ⟨by omega, by omega, hr⟩
   all_goals
     exfalso
     simp only [exec] at h
-    repeat' (first | (cases h; done) | split at h)
+    repeat' (first | (cases h; done) | exact absurd h (rs _) | split at h)
 
 /-! ### Instructions do not resize the heap -/
 
@@ -275,8 +329,18 @@ theorem atom_keeps (t : Spec) (tag : BitVec 32) : Keeps t.limit (t.atom tag) := 
   · intro s' h; cases h
   · exact alloc_keeps fun u s' h => by cases h; rfl
 
+theorem raise_keeps (t : Spec) : Keeps t.limit (Spec.raise t) := by
+  unfold Spec.raise; intro s' h; repeat' (first | (cases h; first | rfl | done) | split at h)
 theorem exec_limit (s : Spec) (op : Op) : Keeps s.limit (exec code s op) := by
   cases op
+  case raise => exact raise_keeps _
+  case bin b =>
+    simp only [exec]
+    split
+    · split
+      · exact raise_keeps _
+      · split <;> (intro s' h; cases h) <;> rfl
+    · intro s' h; cases h
   case makeblock1 => exact block_keeps _ _ _
   case makeblock2 => exact block_keeps _ _ _
   case makeblock3 => exact block_keeps _ _ _
@@ -312,7 +376,7 @@ theorem exec_limit (s : Spec) (op : Op) : Keeps s.limit (exec code s op) := by
   all_goals
     intro s' h
     simp only [exec] at h
-    repeat' (first | (cases h; first | done | rfl) | split at h)
+    repeat' (first | (cases h; first | done | rfl) | (have := raise_keeps _ s' h; exact this) | (have := alloc_keeps (fun u s' h => by cases h; rfl) s' h; exact this) | split at h)
 
 /-! ### One instruction, with a collection if it needs one -/
 
@@ -342,10 +406,19 @@ theorem live_pc {p : BitVec 24} {a : Nat} : Live { s with pc := p } f a ↔ Live
 
 /-- The operands of the instruction at pc, wherever pc has moved on to. -/
 theorem moved_pc {s' : Spec} {L : List Nat} {p : BitVec 24} (h : Moved { s with pc := p } s' f to_ L) : Moved s { s' with pc := s.pc } f to_ L :=
-  { pc := rfl, sp := h.sp, extra := h.extra, accu := h.accu, env := h.env, stack := h.stack, globals := h.globals, block := h.block
+  { pc := rfl, sp := h.sp, extra := h.extra, trap := h.trap, accu := h.accu, env := h.env, stack := h.stack, globals := h.globals, block := h.block
     const := h.const, live := fun a => (h.live a).trans live_pc, nodup := h.nodup, hp := h.hp, limit := h.limit }
 
 /-- What a collection leaves is the interrupted instruction at S_EXEC, in the new state. -/
+theorem atExec_opcode (s : Spec) (op : Op) (j : Rtl) : (atExec code s op j).opcode = op := by
+  cases op <;> first | rfl | (rename_i k; cases k <;> rfl)
+
+/-- Only C_CALL1 and C_CALL2 look at the accumulator to see how much it needs. -/
+theorem need_same {r r' : Rtl} (h1 : r.opcode = r'.opcode) (h2 : r.imm = r'.imm) (h3 : r.nvars = r'.nvars) (h4 : r.alloc_wosize = r'.alloc_wosize)
+    (h5 : r.extra_args = r'.extra_args) (hc : r'.opcode ≠ .ccall2) (hc1 : r'.opcode ≠ .ccall1) : alloc_need r = alloc_need r' := by
+  simp only [alloc_need, h1, h2, h3, h4, h5]
+  split <;> first | rfl | exact absurd (by assumption) hc | exact absurd (by assumption) hc1
+
 theorem exec_again {s s' : Spec} {op : Op} {j r : Rtl} (h : At .EXEC s' r) (hp : s'.pc = (atExec code s op j).pc)
     (ho : (r.opcode, r.imm, r.imm2, r.nvars, r.offset, r.alloc_wosize, r.alloc_tag) =
       ((atExec code s op j).opcode, (atExec code s op j).imm, (atExec code s op j).imm2, (atExec code s op j).nvars, (atExec code s op j).offset,
@@ -398,7 +471,7 @@ theorem instruction_after_collection {y : Sys} (h : Ref code s y) (sp : Space s 
       obtain ⟨j', e⟩ := hj
       exact .intro rfl (by show E.rd_phase = _; rw [e]) rfl (by show E.accu = _; rw [e]; rfl) (by show E.env = _; rw [e]; rfl)
         (by show E.extra_args = _; rw [e]; rfl) (by show E.sp = _; rw [e]; rfl) (by show E.hp = _; rw [e]; rfl) (by show E.hp_limit = _; rw [e]; rfl)
-        (by show E.stack_mem = _; rw [e]; rfl) (by show E.globals_mem = _; rw [e]; rfl) (by show E.heap_mem = _; rw [e]; rfl)
+        (by show E.stack_mem = _; rw [e]; rfl) (by show E.globals_mem = _; rw [e]; rfl) (by show E.heap_mem = _; rw [e]; rfl) (by show E.trapsp = _; rw [e]; rfl)
     have sp1 : Space { s with pc := E.pc } f to_ r1.gc := by
       simp only [half, Prod.mk.injEq] at k1
       exact { heap_lo := k1.1.trans sp.heap_lo, semi := k1.2.1.trans sp.semi, from_lo := k1.2.2.trans sp.from_lo, order := sp.order, fits := sp.fits, limit := sp.limit }
@@ -435,7 +508,21 @@ theorem instruction_after_collection {y : Sys} (h : Ref code s y) (sp : Space s 
           have hx : r2.extra_args = E.extra_args := by
             obtain ⟨j', e⟩ := at2; obtain ⟨j'', e'⟩ := hj
             rw [e, e']; exact mv.extra
-          simp only [alloc_need, op2.1, op2.2.1, op2.2.2.2.1, op2.2.2.2.2.2.1, hx, r1]
+          have hE' : E.opcode = op := by rw [← hE]; exact atExec_opcode ..
+          by_cases hc : op = .ccall2 ∨ op = .ccall1
+          · -- the length asked for is an integer, which the collector leaves alone
+            obtain ⟨n, hn⟩ : ∃ n, s.accu = .int n := by
+              rcases hc with rfl | rfl
+              · obtain ⟨n, hn, _⟩ := vect_full hs; exact ⟨n, hn⟩
+              · obtain ⟨n, hn, _⟩ := bytes_full hs; exact ⟨n, hn⟩
+            have ha : r2.accu = E.accu := by
+              obtain ⟨j', e⟩ := at2; obtain ⟨j'', e'⟩ := hj
+              have h1 : r2.accu = enc s'.accu := by rw [e]; rfl
+              have h2 : E.accu = enc s.accu := by rw [e']; rfl
+              have h3 : s'.accu = s.accu := by rw [mv.accu]; show forward _ _ _ _ s.accu = s.accu; rw [hn]; rfl
+              rw [h1, h2, h3]
+            simp only [alloc_need, op2.1, op2.2.1, op2.2.2.2.1, op2.2.2.2.2.2.1, hx, r1, ha]
+          · exact need_same op2.1 op2.2.1 op2.2.2.2.1 op2.2.2.2.2.2.1 hx (by rw [hE']; exact fun h => hc (.inl h)) (by rw [hE']; exact fun h => hc (.inr h))
         rw [this] at q3
         have h1 := mv'.hp; have h2 := mv'.limit
         simp only at h1 h2 q3; omega
