@@ -1,0 +1,93 @@
+diff --git a/himbaechel/uarch/xilinx/gen/tileconn.py b/himbaechel/uarch/xilinx/gen/tileconn.py
+index 2b1c7d14..cb390290 100644
+--- a/himbaechel/uarch/xilinx/gen/tileconn.py
++++ b/himbaechel/uarch/xilinx/gen/tileconn.py
+@@ -1,11 +1,28 @@
+ import json
++from array import array
+ 
+ def apply_tileconn(f, d):
++    # Nodes as linked lists of wires in flat arrays, not as objects: a large device has tens of millions of wires, and an object for each
++    # does not fit in 8 GB.  A wire is numbered by its tile's first wire plus its index in the tile.  The order of the wires in a node is
++    # the order in which they were joined.
++    total = 0
++    for tile in d.tiles:
++        tile.first_wire = total
++        total += len(tile.data.wires)
++    d.node_root = array('i', range(total))
++    d.node_next = array('i', [-1]) * total
++    d.node_tail = array('i', range(total))
++    root, nxt, tail = d.node_root, d.node_next, d.node_tail
+     def merge_nodes(a, b):
+-        for bwire in b.wires:
+-            bwire.tile.wire_to_node[bwire.index] = a
+-            a.wires.append(bwire)
+-        b.wires = []
++        a = root[a]
++        b = root[b]
++        assert a != b
++        w = b
++        while w != -1:
++            root[w] = a
++            w = nxt[w]
++        nxt[tail[a]] = b
++        tail[a] = tail[b]
+ 
+     tj = json.load(f)
+     # Restructure to tiletype -> coord offset -> type -> wire_pairs
+@@ -34,5 +51,6 @@ def apply_tileconn(f, d):
+                 continue
+             # Found a pair with connections
+             wc = nd[ntt]
++            wa, wb = tile.data.wires_by_name, ntile.data.wires_by_name
+             for wirea, wireb in wc:
+-                merge_nodes(tile.wire(wirea).node(), ntile.wire(wireb).node())
++                merge_nodes(tile.first_wire + wa[wirea].index, ntile.first_wire + wb[wireb].index)
+diff --git a/himbaechel/uarch/xilinx/gen/xilinx_gen.py b/himbaechel/uarch/xilinx/gen/xilinx_gen.py
+index 1a6fe820..ab86d3b8 100644
+--- a/himbaechel/uarch/xilinx/gen/xilinx_gen.py
++++ b/himbaechel/uarch/xilinx/gen/xilinx_gen.py
+@@ -2,6 +2,7 @@ from os import path
+ import sys
+ import argparse
+ import xilinx_device
++from xilinx_device import Wire
+ import filters
+ import struct
+ import itertools
+@@ -896,17 +897,30 @@ def main():
+     # until the border tile types exist.
+     boundary = []            # (node_wires, timing_class, canonical name, all wire names, border x, border y)
+     border_records = {}      # (bx, by) -> list of canonical names
++    import bisect
++    firsts = [t.first_wire for t in d.tiles]
++    class Joined:
++        pass
++    def joined(r):
++        n = Joined()
++        n.wires = []
++        while r != -1:
++            t = d.tiles[bisect.bisect_right(firsts, r) - 1]
++            while r - t.first_wire >= len(t.data.wires): raise AssertionError(r)
++            n.wires.append(Wire(t, r - t.first_wire))
++            r = d.node_next[r]
++        return n
+     print("Processing nodes...")
+     for row in range(d.height):
+         # TODO: GND and VCC row connectivity...
+         for col in range(d.width):
+             t = d.tiles_by_xy[col, row]
+-            for w in t.wires():
+-                n = w.node()
+-                uid = n.unique_index()
+-                if uid in seen_nodes:
++            for wi in range(t.first_wire, t.first_wire + len(t.data.wires)):
++                r = d.node_root[wi]
++                if d.node_next[r] == -1 or r in seen_nodes:     # a node of one wire is not written
+                     continue
+-                seen_nodes.add(uid)
++                seen_nodes.add(r)
++                n = joined(r)
+                 if win is not None:
+                     ins = [nw for nw in n.wires if inside(nw.tile)]
+                     if not ins:

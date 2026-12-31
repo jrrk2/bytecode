@@ -1,0 +1,13 @@
+1 + 2
+let rec fact n = if n = 0 then 1 else n * fact (n - 1)
+fact 10
+355. /. 113.
+type t = L | N of t * int * t
+let rec ins x t = match t with L -> N (L, x, L) | N (a, y, b) -> if x < y then N (ins x a, y, b) else N (a, y, ins x b)
+let rec sum t = match t with L -> 0 | N (a, y, b) -> sum a + y + sum b
+let rec build n t = if n = 0 then t else build (n - 1) (ins (n * 7919 mod 1009) t)
+sum (build 1000 L)
+let rec churn n = if n = 0 then 0 else (sum (build 200 L) + churn (n - 1)) mod 65521
+churn 40
+let a = Array.make 5 1
+String.length "abc"
