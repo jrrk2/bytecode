@@ -325,8 +325,8 @@ def exec_body (r : Rtl) : Rtl :=
   | .appterm1 =>
     if !r.rd_phase then request
     else { d with temp_arg1 := r.st_rd_a, sp := r.sp + r.imm.setWidth 15 - 1, state := .APPTERM1_WRITE }
-  | .appterm2 => { d with op_cycle_count := 0, state := .APPTERM2_READ_ARGS }
-  | .appterm3 => { d with op_cycle_count := 0, state := .APPTERM3_READ_ARGS }
+  | .appterm2 => { d with temp_stack_addr := r.sp, op_cycle_count := 0, state := .APPTERM2_READ_ARGS }
+  | .appterm3 => { d with temp_stack_addr := r.sp, op_cycle_count := 0, state := .APPTERM3_READ_ARGS }
   | .appterm => { d with op_cycle_count := (r.imm - 1).setWidth 8, state := .APPTERM_COPY }
   | .return =>
     if r.extra_args ≠ 0 then
