@@ -2438,6 +2438,7 @@ let iw_hon = ref false
 let iw_flushed = ref 256             (* code words below this are on the server (0..255 wait in iw_first) *)
 let iw_hw = ref 0                    (* one past the highest code word written *)
 let iw_first = create_bytes 1024
+let iw_bad = ref false               (* a patch was wanted in a piece that has gone: the image is no good *)
 let iw_hdr = create_bytes 32
 let iw_tail = ref (create_bytes 0)
 let iw_tail_cap = ref 0
@@ -2484,11 +2485,15 @@ let iw_send_piece () =
 (* a word's top byte with its sign, so that a negative constant is read back as itself, on a 64-bit host too *)
 let signed8 b = (b lxor 0x80) - 0x80
 
+let iw_past () =
+  if not !iw_bad then begin puts "image: a patch reaches back past the window"; newline () end;
+  iw_bad := true
+
 let iw_rd w =
   if w < 256 then
     int_of_char (bytes_get iw_first (4 * w)) lor (int_of_char (bytes_get iw_first (4 * w + 1)) lsl 8)
     lor (int_of_char (bytes_get iw_first (4 * w + 2)) lsl 16) lor (signed8 (int_of_char (bytes_get iw_first (4 * w + 3))) lsl 24)
-  else if w < !iw_flushed then begin puts "image: a patch reaches back past the window"; newline (); 0 end
+  else if w < !iw_flushed then begin iw_past (); 0 end
   else begin
     let a = iw_slot w in
     iw_b a lor (iw_b (a + 1) lsl 8) lor (iw_b (a + 2) lsl 16) lor (signed8 (iw_b (a + 3)) lsl 24)
@@ -2500,7 +2505,8 @@ let iw_wr w v =
   if w < 256 then begin
     bytes_set iw_first (4 * w) (char_of_int b0); bytes_set iw_first (4 * w + 1) (char_of_int b1);
     bytes_set iw_first (4 * w + 2) (char_of_int b2); bytes_set iw_first (4 * w + 3) (char_of_int b3)
-  end else begin
+  end else if w < !iw_flushed then iw_past ()      (* its place in the ring is another word's by now *)
+  else begin
     while w >= !iw_flushed + !iw_ring do iw_send_piece () done;
     let a = iw_slot w in
     iw_setb a b0; iw_setb (a + 1) b1; iw_setb (a + 2) b2; iw_setb (a + 3) b3;
@@ -4764,7 +4770,7 @@ let img_begin (nm0 : string) =
   (if !out_dev = 1 then begin
      (* the ring: as much of the free part of the RAM disk as there is, up to 32768 words, without making it a file *)
      (if io_read disk_size_reg = 0 then begin
-        iw_ring := 16384; iw_hon := true; iw_heap := create_bytes (4 * 16384)         (* no RAM disk: 64 KiB of the heap *)
+        iw_ring := 8192; iw_hon := true; iw_heap := create_bytes (4 * 8192)           (* no RAM disk: 32 KiB of the heap; the longest patch in this file is 6.9K words *)
       end else begin
         let free = rfs_free () in
         let r = ((io_read disk_size_reg - free) / 4) / 256 * 256 in
@@ -4780,7 +4786,7 @@ let img_begin (nm0 : string) =
   sv_lits := !literals; sv_flts := !float_lits;
   globals := []; literals := []; float_lits := []; next_global := 12;   (* 0..11 are the predefined exceptions *)
   img_frags := []; img_strs := []; img_flts := [];
-  img_mode := true;
+  img_mode := true; iw_bad := false;
   cp := 0;
   em_reset ();
   emit op_branch; emit 0;                       (* word 0 jumps to main, which comes last *)
@@ -4878,10 +4884,13 @@ let img_end (_n : int) =
   let nglob = !next_global in
   let gbase = hbase + 4 * !hw in
   let total = gbase + 4 * nglob - !img_at in
-  if !img_dev = 0 && !img_at + total > io_read disk_size_reg then begin
+  if !iw_bad || (!img_dev = 0 && !img_at + total > io_read disk_size_reg) then begin
+    if !iw_bad then begin puts "image: the window is too small for this source"; newline () end
+    else begin
     puts "image too big: "; put_int code_words; puts " code words, "; put_int !hw; puts " heap words, ";
-    put_int nglob; puts " globals; "; put_int (!img_at + total); puts " bytes against a disk of "; put_int (io_read disk_size_reg); newline ();
-    img_mode := false;
+    put_int nglob; puts " globals; "; put_int (!img_at + total); puts " bytes against a disk of "; put_int (io_read disk_size_reg); newline ()
+    end;
+    img_mode := false; img_dev := 0;
     cp := !sv_cp; next_global := !sv_next; globals := !sv_globals;
     literals := !sv_lits; float_lits := !sv_flts;
     em_reset ();
