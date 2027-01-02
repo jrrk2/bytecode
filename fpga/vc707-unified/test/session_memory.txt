@@ -1,0 +1,18 @@
+mem(0,0)
+external io_read : int -> int = "vm_io_read"
+io_read 4109
+io_read 12303
+let rec deep n = if n = 0 then 0 else 1 + deep (n - 1)
+deep 50000
+let h = open_out "big.txt"
+let rec wr n = if n = 0 then 0 else (output_string h "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; wr (n - 1))
+wr 10000
+close_out h
+let g = open_in "big.txt"
+in_channel_length g
+seek_in g 600000
+really_input_string g 20
+let rec blist n a = if n = 0 then a else blist (n - 1) (n :: a)
+let rec len l a = match l with [] -> a | h :: t -> len t (a + 1)
+len (blist 300000 []) 0
+files 0

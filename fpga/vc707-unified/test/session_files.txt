@@ -1,0 +1,24 @@
+mem(0,0)
+1 + 2
+let rec fact n = if n = 0 then 1 else n * fact (n - 1)
+fact 10
+355. /. 113.
+type t = L | N of t * int * t
+let rec ins x t = match t with L -> N (L, x, L) | N (a, y, b) -> if x < y then N (ins x a, y, b) else N (a, y, ins x b)
+let rec sum t = match t with L -> 0 | N (a, y, b) -> sum a + y + sum b
+let rec build n t = if n = 0 then t else build (n - 1) (ins (n * 7919 mod 1009) t)
+sum (build 1000 L)
+let rec churn n = if n = 0 then 0 else (sum (build 200 L) + churn (n - 1)) mod 65521
+churn 40
+write_file "a.txt" "hello from the disk"
+read_file "a.txt"
+let rec rep n s = if n = 0 then s else rep (n - 1) (s ^ s)
+write_file "b.txt" (rep 14 "0123456789abcde\n")
+String.length (read_file "b.txt")
+read_file "b.txt" = rep 14 "0123456789abcde\n"
+read_file "a.txt"
+!
+mem(0,0)
+let rec fib n = if n < 2 then n else fib (n - 1) + fib (n - 2)
+fib 20
+read_file "a.txt"

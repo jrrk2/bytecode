@@ -1,0 +1,16 @@
+mem(0,0)
+let rec blist n a = if n = 0 then a else blist (n - 1) (n :: a)
+let rec len l a = match l with [] -> a | h :: t -> len t (a + 1)
+len (blist 60000 []) 0
+let rec churn k = if k = 0 then 0 else len (blist 1000 []) 0 - 999 + churn (k - 1)
+churn 200
+let rec deep n = if n = 0 then 0 else 1 + deep (n - 1)
+deep 100000
+let rec loop n = if n < 0 then 0 else loop (n + 1)
+loop 0
+~20
+blist 3000 []
+~12
+let a = [| 1; 2; 3 |]
+a.(5)
+6 * 7
