@@ -1,0 +1,201 @@
+--- a/ocaml4142_vm_rtl.sv
++++ b/ocaml4142_vm_rtl.sv
+@@ -97,6 +97,17 @@
+     input  logic [HEAP_AW-1:0]  load_addr,
+     input  logic [VALUEW-1:0]   load_data,
+     input  logic [HEAP_AW-1:0]  image_heap_words,
++`ifdef VM_EXT_HEAP
++    // The heap is outside: a request made in one cycle is on xh_* in the next (xh_req changes for each), and the words asked for must be
++    // on xh_rd_a/b by the end of that cycle, and stay until the same port reads again.  Whatever needs longer stops clk.  The dynamic heap
++    // starts at xh_base (above the image) and each semi-space is xh_semi words: both taken while reset is held.
++    output logic                xh_req,
++    output logic                xh_re_a, xh_re_b, xh_we_a,
++    output logic [HEAP_AW-1:0]  xh_addr_a, xh_addr_b,
++    output logic [VALUEW-1:0]   xh_wd_a,
++    input  logic [VALUEW-1:0]   xh_rd_a, xh_rd_b,
++    input  logic [HEAP_AW:0]    xh_base, xh_semi,
++`endif
+ 
+     // PROTECT: a protected register had one bit wrong, and it is being corrected (high for that cycle); or more than one,
+     // or a word read from a memory failed its parity: the machine has stopped without using it, until reset.
+@@ -371,7 +382,9 @@
+ 
+ 
+ 
++`ifndef VM_EXT_HEAP
+   logic [  VALUEW-1:0] heap_mem [ 0:(1<<HEAP_AW)-1];
++`endif
+   logic [ HEAP_AW-1:0] hp;
+   logic [ HEAP_AW-1:0] hp_after_image = HEAP_INIT_WORDS;
+ 
+@@ -419,9 +432,14 @@
+   logic [HEAP_AW-1:0] image_words;
+   logic [HEAP_AW:0] heap_base, semi_space;
+   assign image_words = EXTERNAL_IMAGE ? image_heap_words : hp_after_image;
++`ifdef VM_EXT_HEAP
++  assign heap_base = xh_base;
++  assign semi_space = xh_semi;
++`else
+   assign heap_base = (image_words == 0) ? 1 : image_words;
+   assign semi_space = (gc_semispace_override != 0) ? gc_semispace_override
+                     : (((1 << HEAP_AW) - 1 - heap_base) >> 1);
++`endif
+ 
+   // A pointer into the current from-space: even, no code-pointer marker,
+   // an index in [from_lo, from_lo + gc_semi).
+@@ -475,6 +493,11 @@
+     endcase
+   endfunction
+ 
++`ifdef VM_EXT_HEAP
++  function automatic logic [VALUEW-1:0] mark_empty(input logic [27:0] idx);
++    mark_empty = VALUEW'({idx[27:8], 4'hA, idx[7:0]});
++  endfunction
++`endif
+   function automatic logic [VALUEW-1:0] Make_header(input int wosize, input int tag);
+     logic [ 7:0] tag8 = tag;
+     logic [15:0] wosize16 = wosize;
+@@ -774,13 +797,19 @@
+     string heap_file, globals_file;
+     int heap_words;
+ `endif
++`ifndef VM_EXT_HEAP
+     if (HEAP_INIT != "") $readmemh(HEAP_INIT, heap_mem);
++`endif
+     if (GLOBALS_INIT != "") $readmemh(GLOBALS_INIT, globals_mem);
+ `ifndef SYNTHESIS
++`ifndef VM_EXT_HEAP
+     if ($value$plusargs("heap=%s", heap_file)) $readmemh(heap_file, heap_mem);
++`endif
+     if ($value$plusargs("globals=%s", globals_file)) $readmemh(globals_file, globals_mem);
+     if (PROTECT) begin  // an image has no check bits
++`ifndef VM_EXT_HEAP
+       for (int i = 0; i < (1 << HEAP_AW); i++) heap_mem[i] = mem_pack(heap_mem[i]);
++`endif
+       for (int i = 0; i < (1 << GLOBALS_AW); i++) globals_mem[i] = mem_pack(globals_mem[i]);
+     end
+     if ($value$plusargs("heap_words=%d", heap_words)) hp_after_image = heap_words;
+@@ -837,6 +866,11 @@
+   logic [VALUEW-1:0] st_ra_q, st_rb_q, hm_ra_q, hm_rb_q, gm_ra_q, gm_rb_q;  // as they come from the memories
+   assign st_rd_a = mem_unpack(st_ra_q);
+   assign st_rd_b = mem_unpack(st_rb_q);
++`ifdef VM_EXT_HEAP
++  initial xh_req = 1'b0;
++  assign hm_ra_q = xh_rd_a;
++  assign hm_rb_q = xh_rd_b;
++`endif
+   assign hm_rd_a = mem_unpack(hm_ra_q);
+   assign hm_rd_b = mem_unpack(hm_rb_q);
+   assign gm_rd_a = mem_unpack(gm_ra_q);
+@@ -1024,6 +1058,7 @@
+     div_want_mod     <= want_mod;
+   endtask
+ 
++`ifndef VM_EXT_HEAP
+ `ifndef SYNTHESIS
+   // +heapdump=FILE: the heap, as $readmemh words, when the simulation ends (compared with a readback of the board's block RAM)
+   final begin
+@@ -1075,6 +1110,7 @@
+     if (bad) $error("GC: %0d inconsistencies in to-space", bad);
+   endtask
+ `endif
++`endif
+ 
+   always_comb begin
+     case (opcode)
+@@ -1149,9 +1185,11 @@
+         gm_addr_a = load_addr[GLOBALS_AW-1:0];
+         gm_wd_a = load_data;
+       end else begin
++`ifndef VM_EXT_HEAP
+         hm_we_a = 1'b1;
+         hm_addr_a = load_addr;
+         hm_wd_a = load_data;
++`endif
+       end
+     end
+ 
+@@ -1248,10 +1286,12 @@
+           $display("  stack[sp+2]=0x%08x", stack_mem[sp+2]);
+           $display("  stack[sp+3]=0x%08x", stack_mem[sp+3]);
+           $display("  stack[sp+4]=0x%08x", stack_mem[sp+4]);
++`ifndef VM_EXT_HEAP
+           $display("  heap[hp-1]=0x%08x", heap_mem[hp-1]);
+           $display("  heap[hp-2]=0x%08x", heap_mem[hp-2]);
+           $display("  heap[hp-3]=0x%08x", heap_mem[hp-3]);
+           $display("  heap[hp-4]=0x%08x", heap_mem[hp-4]);
++`endif
+           `endif
+           pc_d    = pc + 1;
+           state_d = S_DECIDE_IMM;
+@@ -2941,9 +2981,16 @@
+           heap_read_a(gc_val[HEAP_AW+1:2]);      // header
+           heap_read_b(gc_val[HEAP_AW+1:2] + 1);  // field 0: the forward pointer, if copied
+           hold_for_read();
++`ifdef VM_EXT_HEAP
++        // memory of 32-bit words has no bit 35: 1010 in bits 11:8 is the mark instead (a header's colour is 00 or FF), and the
++        // other 28 bits are the new address
++        end else if (hm_rd_a[11:8] == 4'hA) begin
++          gc_new <= VALUEW'({hm_rd_a[31:12], hm_rd_a[7:0], 2'b00});
++`else
+         end else if (hm_rd_a[VALUEW-1]) begin
+           // an empty block copied before: its header is its new address (see S_GC_MARK)
+           gc_new <= {1'b0, hm_rd_a[VALUEW-2:0]};
++`endif
+           state_d  = gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
+         end else if (hm_rd_a[7:0] == INFIX_TAG) begin
+           // inside a CLOSUREREC block: forward the block, keep the offset
+@@ -2993,7 +3040,11 @@
+           if (gc_size == 0) begin
+             // no field 0 for a forward pointer: it replaces the header, with the top bit, which no header has, set.  (Copied
+             // again for every reference, empty blocks could outgrow to-space, and one block became several.)
++`ifdef VM_EXT_HEAP
++            heap_write(gc_obj, mark_empty(28'(gc_new_idx[HEAP_AW-1:0])));
++`else
+             heap_write(gc_obj, {1'b1, {(VALUEW-3-HEAP_AW){1'b0}}, gc_new_idx[HEAP_AW-1:0], 2'b00});
++`endif
+             gc_free_d = gc_free + 1;
+             state_d = gc_return_to_scan ? S_GC_SCAN_WB : S_GC_ROOT_WB;
+           end else begin
+@@ -3103,8 +3154,10 @@
+         S_GC_DONE: begin
+           if (DEBUG_TRACE) begin begin if (DEBUG_LETTERS) begin putc_valid <= 1'b1; putc_char <= "D"; end dbg_gc_active <= 1'b0; dbg_gc_beat <= ~dbg_gc_beat; end end
+ `ifndef SYNTHESIS
++`ifndef VM_EXT_HEAP
+           gc_check_to_space();
+ `endif
++`endif
+           from_lo_d = to_lo;
+           hp_d = gc_free;
+           hp_limit_d = to_lo + gc_semi;
+@@ -4155,10 +4208,12 @@
+           $display("  stack[sp+2]=0x%08x", stack_mem[sp+2]);
+           $display("  stack[sp+3]=0x%08x", stack_mem[sp+3]);
+           $display("  stack[sp+4]=0x%08x", stack_mem[sp+4]);
++`ifndef VM_EXT_HEAP
+           $display("  heap[hp-1]=0x%08x", heap_mem[hp-1]);
+           $display("  heap[hp-2]=0x%08x", heap_mem[hp-2]);
+           $display("  heap[hp-3]=0x%08x", heap_mem[hp-3]);
+           $display("  heap[hp-4]=0x%08x", heap_mem[hp-4]);
++`endif
+           `endif
+ `ifndef SYNTHESIS
+           if (accu == 32'h00000043) begin
+@@ -4183,9 +4238,17 @@
+     if (st_we_a) stack_mem[st_addr_a] <= mem_pack(st_wd_a)`MEM_UPSET;
+     if (st_re_a) st_ra_q <= stack_mem[st_addr_a];
+     if (st_re_b) st_rb_q <= stack_mem[st_addr_b];
++`ifdef VM_EXT_HEAP
++    xh_re_a <= hm_re_a; xh_re_b <= hm_re_b; xh_we_a <= hm_we_a;
++    if (hm_re_a || hm_we_a) xh_addr_a <= hm_addr_a;
++    if (hm_re_b) xh_addr_b <= hm_addr_b;
++    if (hm_we_a) xh_wd_a <= mem_pack(hm_wd_a)`MEM_UPSET;
++    if (hm_re_a || hm_re_b || hm_we_a) xh_req <= !xh_req;      // not reset: a request and its answer stay in step
++`else
+     if (hm_we_a) heap_mem[hm_addr_a] <= mem_pack(hm_wd_a)`MEM_UPSET;
+     if (hm_re_a) hm_ra_q <= heap_mem[hm_addr_a];
+     if (hm_re_b) hm_rb_q <= heap_mem[hm_addr_b];
++`endif
+     if (gm_we_a) globals_mem[gm_addr_a] <= mem_pack(gm_wd_a)`MEM_UPSET;
+     if (gm_re_a) gm_ra_q <= globals_mem[gm_addr_a];
+     if (gm_re_b) gm_rb_q <= globals_mem[gm_addr_b];
