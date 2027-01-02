@@ -17,7 +17,7 @@ md/
 txt/
 old/
 stubs.ml
-*.py
+!*.py
 .DS_Store
 array
 fact
